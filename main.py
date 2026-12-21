@@ -650,6 +650,8 @@ def checkout_order(
     (``stock - qty WHERE stock >= qty``) so two concurrent checkouts can
     never oversell, and a failure anywhere rolls back the whole order.
     """
+    if current_user.role == 'admin':
+        raise HTTPException(status_code=403, detail='Admin accounts cannot place customer orders')
     cart_items = (
         db.query(models.CartItem)
         .filter(models.CartItem.user_id == current_user.id)
@@ -1258,5 +1260,6 @@ def verify_otp(request: Request, data: OTPVerify):
     if not is_valid:
         raise HTTPException(status_code=400, detail="Invalid or expired OTP code")
     return {"message": "OTP verified successfully", "verified": True}
+
 
 

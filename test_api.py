@@ -1,4 +1,4 @@
-"""End-to-end API test suite.
+﻿"""End-to-end API test suite.
 
 Runs entirely in-process with FastAPI's TestClient - no running server is
 required:
@@ -1157,3 +1157,4 @@ class TestChangePassword:
             },
         )
         assert response.status_code == 401
+
