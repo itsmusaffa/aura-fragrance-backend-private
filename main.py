@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 import auth
@@ -683,6 +684,67 @@ def get_my_orders(
         }
         for o in orders
     ]
+
+
+@app.put("/orders/{order_id}/cancel", tags=["Cart & Orders"])
+def cancel_order(
+    order_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Cancel a pending order and restore its stock in one transaction.
+
+    Only `Pending` orders may be cancelled; anything already `Confirmed`,
+    `Shipped` or `Delivered` is rejected with 400.
+    """
+    order = (
+        db.query(models.Order)
+        .filter(
+            models.Order.id == order_id,
+            models.Order.user_id == current_user.id,  # other users' orders -> 404
+        )
+        .first()
+    )
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    if order.status.lower() != "pending":
+        raise HTTPException(
+            status_code=400,
+            detail="Order cannot be cancelled once confirmed",
+        )
+
+    # Atomically claim the order: only one request can flip Pending ->
+    # Cancelled, so stock can never be restored twice under concurrency.
+    claimed = (
+        db.query(models.Order)
+        .filter(
+            models.Order.id == order.id,
+            func.lower(models.Order.status) == "pending",
+        )
+        .update({"status": "Cancelled"}, synchronize_session=False)
+    )
+    if claimed != 1:
+        db.rollback()
+        raise HTTPException(
+            status_code=400,
+            detail="Order cannot be cancelled once confirmed",
+        )
+
+    # Restore stock in the SAME transaction as the status change:
+    # a failure anywhere rolls back both, so stock and status never diverge.
+    for item in order.items:
+        db.query(models.Perfume).filter(models.Perfume.id == item.perfume_id).update(
+            {"stock": models.Perfume.stock + item.quantity},
+            synchronize_session=False,
+        )
+
+    db.commit()
+    return {
+        "message": "Order cancelled successfully",
+        "order_id": order.id,
+        "status": "Cancelled",
+    }
 
 
 # ============================= 4. ADMIN PANEL =============================
