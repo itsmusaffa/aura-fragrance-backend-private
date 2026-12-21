@@ -501,14 +501,20 @@ def add_to_cart(
         )
         .first()
     )
-    # Stock must cover the *combined* quantity, not only this request.
-    requested = (existing.quantity if existing else 0) + item.quantity
-    if perfume.stock < requested:
-        raise HTTPException(status_code=400, detail="Insufficient stock available")
 
     if existing:
-        existing.quantity = requested
+        # Atomic SQL increment: two concurrent adds can never lose one of
+        # the updates (a read-modify-write here would overwrite the other).
+        db.query(models.CartItem).filter(
+            models.CartItem.id == existing.id
+        ).update(
+            {"quantity": models.CartItem.quantity + item.quantity},
+            synchronize_session=False,
+        )
+        db.refresh(existing)
+        requested = existing.quantity
     else:
+        requested = item.quantity
         db.add(
             models.CartItem(
                 user_id=current_user.id,
@@ -516,6 +522,15 @@ def add_to_cart(
                 quantity=item.quantity,
             )
         )
+        db.flush()  # assign the cart row id before the stock check
+
+    # Stock must cover the *combined* quantity. Checked inside the same
+    # transaction, so a failure rolls the cart change back as well.
+    db.refresh(perfume)  # re-read stock written by any concurrent checkout
+    if perfume.stock < requested:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="Insufficient stock available")
+
     db.commit()
     return {"message": "Added to cart successfully"}
 
@@ -962,31 +977,55 @@ def update_order_status(
                 {"stock": models.Perfume.stock + item.quantity},
                 synchronize_session=False,
             )
-    else:
-        if order.status.lower() == "cancelled":
-            # Reinstating a cancelled order must re-reserve its stock,
-            # otherwise the shop could sell items it no longer has.
-            for item in order.items:
-                reserved = (
-                    db.query(models.Perfume)
-                    .filter(
-                        models.Perfume.id == item.perfume_id,
-                        models.Perfume.stock >= item.quantity,
-                    )
-                    .update(
-                        {"stock": models.Perfume.stock - item.quantity},
-                        synchronize_session=False,
-                    )
+    elif order.status.lower() == "cancelled":
+        # Reinstating a cancelled order must re-reserve its stock,
+        # otherwise the shop could sell items it no longer has.
+        #
+        # Atomic claim first: only one request can move a Cancelled order
+        # back to an active status, so stock can never be re-reserved twice
+        # when two requests race (double-click / duplicate submit).
+        claimed = (
+            db.query(models.Order)
+            .filter(
+                models.Order.id == order.id,
+                func.lower(models.Order.status) == "cancelled",
+            )
+            .update({"status": new_status}, synchronize_session=False)
+        )
+        if claimed != 1:
+            db.rollback()
+            db.refresh(order)
+            return {
+                "message": "Order status already changed",
+                "order_id": order.id,
+                "status": order.status,
+            }
+
+        # Re-reserve stock in the SAME transaction as the claim: a failure
+        # rolls the claim back too, so status and stock never diverge.
+        for item in order.items:
+            reserved = (
+                db.query(models.Perfume)
+                .filter(
+                    models.Perfume.id == item.perfume_id,
+                    models.Perfume.stock >= item.quantity,
                 )
-                if reserved != 1:
-                    db.rollback()
-                    raise HTTPException(
-                        status_code=400,
-                        detail=(
-                            "Not enough stock to reactivate this order "
-                            f"({item.perfume.name})"
-                        ),
-                    )
+                .update(
+                    {"stock": models.Perfume.stock - item.quantity},
+                    synchronize_session=False,
+                )
+            )
+            if reserved != 1:
+                db.rollback()
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Not enough stock to reactivate this order "
+                        f"({item.perfume.name})"
+                    ),
+                )
+    else:
+        # Plain transition (e.g. Pending -> Confirmed): no stock movement.
         order.status = new_status
 
     db.commit()

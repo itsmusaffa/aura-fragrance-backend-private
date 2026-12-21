@@ -363,6 +363,22 @@ class TestCartCheckout:
         )
         assert response.status_code == 422
 
+    def test_cart_quantity_accumulates_across_requests(
+        self, client, admin_token, customer
+    ):
+        # Atomic increment: two adds of 3 must give 6, not an overwrite to 3.
+        created = create_product(client, admin_token, stock=10)
+        headers = auth_header(customer["token"])
+        for _ in range(2):
+            response = client.post(
+                "/cart", json={"perfume_id": created["id"], "quantity": 3},
+                headers=headers,
+            )
+            assert response.status_code == 200, response.text
+        cart = client.get("/cart", headers=headers).json()
+        assert cart["items"][0]["quantity"] == 6
+        assert cart["total_price"] == 600.0
+
     def test_combined_quantity_cannot_exceed_stock(self, client, admin_token, customer):
         created = create_product(client, admin_token, stock=5)
         headers = auth_header(customer["token"])
@@ -936,3 +952,40 @@ class TestAdminOrderStatus:
             headers=auth_header(customer["token"]),
         )
         assert response.status_code == 403
+
+    def test_double_reactivate_deducts_stock_once(
+        self, client, admin_token, customer
+    ):
+        product_id, order_id = place_order(
+            client, admin_token, customer, stock=10, quantity=3
+        )
+        admin = auth_header(admin_token)
+        # checkout: 10 - 3 = 7 -> admin cancel: 7 + 3 = 10
+        client.put(
+            f"/admin/orders/{order_id}/status",
+            json={"status": "Cancelled"},
+            headers=admin,
+        )
+        assert client.get(f"/products/{product_id}").json()["stock"] == 10
+
+        # First reactivation re-reserves 3: 10 -> 7.
+        first = client.put(
+            f"/admin/orders/{order_id}/status",
+            json={"status": "Confirmed"},
+            headers=admin,
+        )
+        assert first.status_code == 200, first.text
+        assert client.get(f"/products/{product_id}").json()["stock"] == 7
+
+        # Second (duplicate) request must be a no-op: stock stays 7, never 4.
+        second = client.put(
+            f"/admin/orders/{order_id}/status",
+            json={"status": "Confirmed"},
+            headers=admin,
+        )
+        assert second.status_code == 200, second.text
+        assert client.get(f"/products/{product_id}").json()["stock"] == 7
+        orders = client.get(
+            "/orders/my", headers=auth_header(customer["token"])
+        ).json()
+        assert orders[0]["status"] == "Confirmed"
