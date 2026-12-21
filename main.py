@@ -1,4 +1,5 @@
-﻿"""Aura Fragrance World - integrated production API (FastAPI)."""
+import time
+"""Aura Fragrance World - integrated production API (FastAPI)."""
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -83,6 +84,18 @@ async def lifespan(_app: FastAPI):
 
 
 is_prod = os.getenv("ENVIRONMENT") == "production"
+import time
+
+# [12] ACCOUNT LOCKOUT (BRUTE-FORCE GUARD): Ekta account e 5 bar bhul password dile 15 min lock hoye jabe
+_LOGIN_FAILURES: dict[str, list] = {}
+MAX_LOGIN_ATTEMPTS = 5
+LOCKOUT_SECONDS = 900
+
+
+# [14] ADMIN AUDIT LOGGING: Admin kono product delete, order update ba user block korle tar record rakhe
+import logging
+audit_logger = logging.getLogger("aura.audit")
+
 app = FastAPI(
     title="Aura Fragrance World - Integrated Production API",
     docs_url=None if is_prod else "/docs",
@@ -135,6 +148,20 @@ allowed_origins = [
     for origin in os.getenv("FRONTEND_URL", "http://localhost:3000").split(",")
     if origin.strip()
 ]
+
+@app.middleware("http")
+async def admin_audit_middleware(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/admin") and request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        audit_logger.warning(
+            "ADMIN_AUDIT | method=%s path=%s status=%s client=%s",
+            request.method,
+            request.url.path,
+            response.status_code,
+            request.client.host if request.client else "unknown",
+        )
+    return response
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
@@ -261,6 +288,14 @@ def get_current_user(
     except jwt.PyJWTError:
         raise HTTPException(status_code=401, detail="Token expired or invalid")
 
+    now_ts = time.time()
+    fail_info = _LOGIN_FAILURES.get(email)
+    if fail_info and fail_info[1] > now_ts:
+        remaining = int((fail_info[1] - now_ts) // 60) + 1
+        raise HTTPException(
+            status_code=429,
+            detail=f"Account temporarily locked due to too many failed attempts. Try again in {remaining} minute(s).",
+        )
     user = db.query(models.User).filter(models.User.email == email).first()
     if user is None:
         raise HTTPException(status_code=401, detail="User not found")
@@ -359,6 +394,8 @@ def reset_password(
             "message": "If an account with this email exists, it has been reset."
         }
     user.hashed_password = auth.get_password_hash(data.new_password)
+    auth.invalidate_user_tokens(user.email)
+    _LOGIN_FAILURES.pop(user.email.lower(), None)
     db.commit()
     return {"message": "Password reset successfully."}
 

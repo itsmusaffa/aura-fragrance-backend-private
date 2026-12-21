@@ -1,5 +1,7 @@
 """Authentication helpers: password hashing and ES256 JWT tokens."""
 import os
+import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -58,6 +60,35 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 
 
 # [5] CREATE JWT TOKEN: Login successful hole user er ID, email, role ar expiry time diye digital ID card banay
+
+# [7] TOKEN REVOCATION & LOGOUT STORE: Logout kora ba password bodlano purono token batil kore
+_REVOKED_JTIS: dict[str, float] = {}
+_USER_TOKEN_CUTOFF: dict[str, float] = {}
+
+
+def revoke_token(token: str) -> None:
+    """Add a JWT's unique ID (jti) to the blocklist until it naturally expires."""
+    try:
+        payload = jwt.decode(token, PUBLIC_KEY, algorithms=[ALGORITHM])
+        jti = payload.get("jti")
+        exp = float(payload.get("exp", time.time() + 7200))
+        if jti:
+            _REVOKED_JTIS[jti] = exp
+    except jwt.PyJWTError:
+        pass
+
+
+def invalidate_user_tokens(email: str) -> None:
+    """Invalidate all tokens issued for this user before right now (e.g. on password reset)."""
+    _USER_TOKEN_CUTOFF[email.strip().lower()] = time.time()
+
+
+def _cleanup_expired_revocations() -> None:
+    now = time.time()
+    expired = [jti for jti, exp in _REVOKED_JTIS.items() if exp < now]
+    for jti in expired:
+        del _REVOKED_JTIS[jti]
+
 def create_access_token(data: dict) -> str:
     to_encode = data.copy()
     now = datetime.now(timezone.utc)
@@ -65,6 +96,7 @@ def create_access_token(data: dict) -> str:
         {
             "iat": now,
             "exp": now + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES),
+            "jti": str(uuid.uuid4()),
         }
     )
     return jwt.encode(to_encode, PRIVATE_KEY, algorithm=ALGORITHM)
@@ -73,4 +105,14 @@ def create_access_token(data: dict) -> str:
 # [6] VERIFY JWT TOKEN: Public key diye check kore token ta ashol kina ar meyad ase kina
 def decode_access_token(token: str) -> dict:
     """Decode and validate a JWT. Raises ``jwt.PyJWTError`` when invalid."""
-    return jwt.decode(token, PUBLIC_KEY, algorithms=[ALGORITHM])
+    payload = jwt.decode(token, PUBLIC_KEY, algorithms=[ALGORITHM])
+    _cleanup_expired_revocations()
+    jti = payload.get("jti")
+    if jti and jti in _REVOKED_JTIS:
+        raise jwt.InvalidTokenError("Token has been revoked (logged out)")
+    sub = (payload.get("sub") or "").strip().lower()
+    iat = float(payload.get("iat", 0))
+    cutoff = _USER_TOKEN_CUTOFF.get(sub, 0)
+    if cutoff and iat < cutoff:
+        raise jwt.InvalidTokenError("Token invalidated after password change")
+    return payload
