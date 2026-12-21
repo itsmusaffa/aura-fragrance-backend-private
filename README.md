@@ -13,7 +13,8 @@ Developed by Musaffa (ID: 24103069)
 - Perfume catalogue with category, brand and gender filtering + pagination
 - Shopping cart with server-side stock validation
 - Checkout in a single DB transaction with atomic stock reservation
-- Order cancellation (pending only) with automatic stock restoration
+- Order lifecycle: customer cancellation (pending only) plus admin status
+  updates with correct stock bookkeeping
 - Server-side coupon validation (`AURA10`, `LUXURY15`, `WELCOME20`)
 - Admin panel: products, orders, customers, contact inquiries
 - Gmail OTP delivery with TTL, attempt limits and rate limiting
@@ -86,12 +87,17 @@ OTP/password reset, contact and account blocking.
   with `{email, new_password, otp}`.
 - `POST /orders/checkout` accepts an optional `coupon_code`; the discount is
   computed server-side and returned as `discount` / `total_amount`.
+- Checkout creates orders as **`Pending`**, so the customer can cancel them
+  via `PUT /orders/{order_id}/cancel` until the store confirms the order.
+- `PUT /admin/orders/{order_id}/status` (admin only) moves an order through
+  `Pending` / `Confirmed` / `Shipped` / `Delivered` / `Cancelled`
+  (case-insensitive input). Cancelling restores stock exactly once;
+  reactivating a `Cancelled` order re-reserves stock and returns `400`
+  when stock is insufficient.
 - `PUT /orders/{order_id}/cancel` cancels an order **only when its status is
   `Pending`**; `Confirmed` / `Shipped` / `Delivered` orders return `400`
   ("Order cannot be cancelled once confirmed"). A successful cancel restores
-  the ordered stock atomically. Note: checkout currently creates orders as
-  `Confirmed`, so only orders moved to `Pending` (future payment flow) can
-  be cancelled.
+  the ordered stock atomically.
 - `GET /products`, `/admin/orders`, `/admin/customers`, `/admin/inquiries`
   accept `skip` and `limit` (max 100, default 100).
 - Login uses OAuth2 form encoding (`application/x-www-form-urlencoded`

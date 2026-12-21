@@ -423,7 +423,7 @@ class TestCartCheckout:
 
         orders = client.get("/orders/my", headers=headers).json()
         assert len(orders) == 1
-        assert orders[0]["status"] == "Confirmed"
+        assert orders[0]["status"] == "Pending"
 
     def test_checkout_empty_cart(self, client, customer):
         response = client.post(
@@ -669,22 +669,25 @@ class TestContactAndBlocking:
 
 
 # ============================== ORDER CANCELLATION ==============================
+def place_order(client, admin_token, customer, stock=10, quantity=3):
+    """Create a product, add to cart and check out (order starts as Pending)."""
+    product_id = create_product(client, admin_token, stock=stock)["id"]
+    headers = auth_header(customer["token"])
+    client.post(
+        "/cart", json={"perfume_id": product_id, "quantity": quantity},
+        headers=headers,
+    )
+    response = client.post(
+        "/orders/checkout",
+        json={"shipping_address": "Banani, Dhaka"},
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    return product_id, response.json()["order_id"]
+
+
 class TestOrderCancellation:
-    def _place_order(self, client, admin_token, customer, stock=10, quantity=3):
-        """Create a product, add to cart and check out (status = Confirmed)."""
-        product_id = create_product(client, admin_token, stock=stock)["id"]
-        headers = auth_header(customer["token"])
-        client.post(
-            "/cart", json={"perfume_id": product_id, "quantity": quantity},
-            headers=headers,
-        )
-        response = client.post(
-            "/orders/checkout",
-            json={"shipping_address": "Banani, Dhaka"},
-            headers=headers,
-        )
-        assert response.status_code == 200, response.text
-        return product_id, response.json()["order_id"]
+    _place_order = staticmethod(place_order)
 
     def test_cancel_pending_order_restores_stock(
         self, client, admin_token, customer
@@ -695,7 +698,7 @@ class TestOrderCancellation:
         # Checkout reserved the stock: 10 - 3 = 7.
         assert client.get(f"/products/{product_id}").json()["stock"] == 7
 
-        set_order_status(order_id, "Pending")
+        # Checkout already created the order as Pending - directly cancellable.
         headers = auth_header(customer["token"])
         response = client.put(f"/orders/{order_id}/cancel", headers=headers)
         assert response.status_code == 200, response.text
@@ -710,7 +713,8 @@ class TestOrderCancellation:
         product_id, order_id = self._place_order(
             client, admin_token, customer, stock=10, quantity=3
         )
-        # Checkout creates the order as "Confirmed" - must NOT be cancellable.
+        # The store confirms the order first - from then on it is locked.
+        set_order_status(order_id, "Confirmed")
         response = client.put(
             f"/orders/{order_id}/cancel", headers=auth_header(customer["token"])
         )
@@ -751,7 +755,7 @@ class TestOrderCancellation:
         product_id, order_id = self._place_order(
             client, admin_token, customer, stock=10, quantity=3
         )
-        set_order_status(order_id, "Pending")
+        # Checkout creates the order as Pending - no status flip needed.
         headers = auth_header(customer["token"])
 
         first = client.put(f"/orders/{order_id}/cancel", headers=headers)
@@ -766,7 +770,6 @@ class TestOrderCancellation:
         self, client, admin_token, customer
     ):
         _, order_id = self._place_order(client, admin_token, customer)
-        set_order_status(order_id, "Pending")
 
         intruder_email = "intruder@example.com"
         register_user(client, intruder_email)
@@ -786,3 +789,150 @@ class TestOrderCancellation:
 
     def test_cancel_requires_authentication(self, client):
         assert client.put("/orders/1/cancel").status_code == 401
+
+
+# ========================= ADMIN ORDER STATUS =========================
+class TestAdminOrderStatus:
+    def test_admin_updates_status_through_lifecycle(
+        self, client, admin_token, customer
+    ):
+        _, order_id = place_order(client, admin_token, customer)
+        # Checkout now creates the order as Pending.
+        orders = client.get(
+            "/orders/my", headers=auth_header(customer["token"])
+        ).json()
+        assert orders[0]["status"] == "Pending"
+
+        headers = auth_header(admin_token)
+        # Lower-case input is normalised to the canonical spelling.
+        response = client.put(
+            f"/admin/orders/{order_id}/status",
+            json={"status": "confirmed"},
+            headers=headers,
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "Confirmed"
+
+        for status in ["Shipped", "Delivered"]:
+            response = client.put(
+                f"/admin/orders/{order_id}/status",
+                json={"status": status},
+                headers=headers,
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["status"] == status
+
+        orders = client.get(
+            "/orders/my", headers=auth_header(customer["token"])
+        ).json()
+        assert orders[0]["status"] == "Delivered"
+
+    def test_admin_cancel_restores_stock(self, client, admin_token, customer):
+        product_id, order_id = place_order(
+            client, admin_token, customer, stock=10, quantity=3
+        )
+        assert client.get(f"/products/{product_id}").json()["stock"] == 7
+
+        response = client.put(
+            f"/admin/orders/{order_id}/status",
+            json={"status": "Cancelled"},
+            headers=auth_header(admin_token),
+        )
+        assert response.status_code == 200, response.text
+        # 7 + 3 = 10 restored.
+        assert client.get(f"/products/{product_id}").json()["stock"] == 10
+        orders = client.get(
+            "/orders/my", headers=auth_header(customer["token"])
+        ).json()
+        assert orders[0]["status"] == "Cancelled"
+
+    def test_admin_cancel_twice_restores_stock_once(
+        self, client, admin_token, customer
+    ):
+        product_id, order_id = place_order(
+            client, admin_token, customer, stock=10, quantity=3
+        )
+        headers = auth_header(admin_token)
+
+        first = client.put(
+            f"/admin/orders/{order_id}/status",
+            json={"status": "Cancelled"},
+            headers=headers,
+        )
+        assert first.status_code == 200
+        assert client.get(f"/products/{product_id}").json()["stock"] == 10
+
+        second = client.put(
+            f"/admin/orders/{order_id}/status",
+            json={"status": "Cancelled"},
+            headers=headers,
+        )
+        # Idempotent no-op: stock must stay restored exactly once (10, not 13).
+        assert second.status_code == 200
+        assert second.json()["status"] == "Cancelled"
+        assert client.get(f"/products/{product_id}").json()["stock"] == 10
+
+    def test_reactivating_cancelled_order_re_reserves_stock(
+        self, client, admin_token, customer
+    ):
+        product_id, order_id = place_order(
+            client, admin_token, customer, stock=10, quantity=3
+        )
+        admin = auth_header(admin_token)
+        client.put(
+            f"/admin/orders/{order_id}/status",
+            json={"status": "Cancelled"},
+            headers=admin,
+        )  # stock restored to 10
+
+        # Sell out: only 2 left but the order needs 3 -> must fail with 400.
+        client.put(
+            f"/admin/products/{product_id}", json={"stock": 2}, headers=admin
+        )
+        response = client.put(
+            f"/admin/orders/{order_id}/status",
+            json={"status": "Confirmed"},
+            headers=admin,
+        )
+        assert response.status_code == 400
+        assert client.get(f"/products/{product_id}").json()["stock"] == 2
+
+        # With stock available the reactivation succeeds and re-reserves 3.
+        client.put(
+            f"/admin/products/{product_id}", json={"stock": 5}, headers=admin
+        )
+        response = client.put(
+            f"/admin/orders/{order_id}/status",
+            json={"status": "Confirmed"},
+            headers=admin,
+        )
+        assert response.status_code == 200, response.text
+        assert client.get(f"/products/{product_id}").json()["stock"] == 2
+
+    def test_admin_invalid_status_rejected(self, client, admin_token):
+        response = client.put(
+            "/admin/orders/1/status",
+            json={"status": "Banana"},
+            headers=auth_header(admin_token),
+        )
+        assert response.status_code == 400
+        assert "Invalid status" in response.json()["detail"]
+
+    def test_admin_status_unknown_order_404(self, client, admin_token):
+        response = client.put(
+            "/admin/orders/999999/status",
+            json={"status": "Confirmed"},
+            headers=auth_header(admin_token),
+        )
+        assert response.status_code == 404
+
+    def test_customer_cannot_update_order_status(
+        self, client, admin_token, customer
+    ):
+        _, order_id = place_order(client, admin_token, customer)
+        response = client.put(
+            f"/admin/orders/{order_id}/status",
+            json={"status": "Confirmed"},
+            headers=auth_header(customer["token"]),
+        )
+        assert response.status_code == 403
