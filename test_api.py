@@ -303,6 +303,15 @@ class TestProducts:
         page2 = client.get("/products?skip=2&limit=2").json()
         assert len(page2) == 1
 
+    def test_product_listing_order_is_deterministic(self, client, admin_token):
+        # Without ORDER BY, offset/limit pages could repeat or skip rows.
+        for name in ["Zeta", "Alpha", "Mid"]:
+            create_product(client, admin_token, name=name)
+        first = [p["id"] for p in client.get("/products").json()]
+        second = [p["id"] for p in client.get("/products").json()]
+        assert first == sorted(first)  # stable ORDER BY id
+        assert first == second  # same order on every call
+
     def test_delete_product_blocked_when_ordered(self, client, admin_token, customer):
         created = create_product(client, admin_token)
         client.post(
@@ -508,6 +517,33 @@ class TestCartCheckout:
         assert response.status_code == 400
         # No partial order may remain after a failed checkout.
         assert client.get("/orders/my", headers=headers).json() == []
+
+    def test_checkout_with_orphan_cart_row_rejected(
+        self, client, admin_token, customer
+    ):
+        created = create_product(client, admin_token, stock=5)
+        headers = auth_header(customer["token"])
+        client.post(
+            "/cart", json={"perfume_id": created["id"], "quantity": 1},
+            headers=headers,
+        )
+        # Simulate legacy data: the product was deleted while foreign keys
+        # were off (original code), leaving an orphan cart row behind.
+        conn = engine.connect().execution_options(isolation_level="AUTOCOMMIT")
+        try:
+            conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
+            conn.exec_driver_sql(
+                f"DELETE FROM perfumes WHERE id = {created['id']}"
+            )
+        finally:
+            conn.close()
+        response = client.post(
+            "/orders/checkout",
+            json={"shipping_address": "Banani, Dhaka"},
+            headers=headers,
+        )
+        assert response.status_code == 400
+        assert response.json()["detail"] == "A cart item is no longer available"
 
 
 # ============================== COUPONS ==============================
