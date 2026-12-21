@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Environment & secrets - never commit these
+.env
+*.pem
+
+# Local databases
+*.db
+*.sqlite3
+
+# Test / coverage tooling
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+
+# Node (not used by this backend; safety net)
+node_modules/

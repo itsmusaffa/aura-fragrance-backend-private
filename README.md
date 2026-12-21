@@ -1,8 +1,121 @@
-﻿# Aura Fragrance World - Backend API
+# Aura Fragrance World - Backend API
+
+FastAPI backend for the Aura Fragrance World perfume store: JWT authentication,
+role-based access control (customer/admin), product catalogue, shopping cart,
+coupon-aware checkout, order management and Gmail-based OTP verification.
+
 Developed by Musaffa (ID: 24103069)
 
-## Features Included:
-- User Registration & Login (JWT Authentication)
-- Role-Based Access Control (Customer & Admin)
-- Perfume Catalog (Category, Brand, Men/Women/Unisex Filtering)
-- SQLAlchemy ORM & PostgreSQL/SQLite Database Support
+## Features
+
+- User registration & login (ES256 JWT, bcrypt password hashing)
+- Role-based access control (customer & admin) enforced server-side
+- Perfume catalogue with category, brand and gender filtering + pagination
+- Shopping cart with server-side stock validation
+- Checkout in a single DB transaction with atomic stock reservation
+- Server-side coupon validation (`AURA10`, `LUXURY15`, `WELCOME20`)
+- Admin panel: products, orders, customers, contact inquiries
+- Gmail OTP delivery with TTL, attempt limits and rate limiting
+- Security headers, CORS allow-list, rate limits on sensitive endpoints
+- SQLAlchemy 2.0 ORM with PostgreSQL / SQLite support
+
+## Requirements
+
+- Python 3.11+
+- `cryptography` (bundled via `requirements.txt`) for ES256 keys
+
+## Setup
+
+```bash
+# 1. Create and activate a virtual environment
+python -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+
+# 2. Install dependencies
+pip install -r requirements.txt
+
+# 3. Generate the JWT key pair (private_key.pem / public_key.pem, git-ignored)
+python generate_keys.py
+
+# 4. Configure the environment
+cp .env.example .env             # then edit the values
+
+# 5. Run the API
+uvicorn main:app --reload
+```
+
+- Interactive API docs: <http://127.0.0.1:8000/docs> (disabled when
+  `ENVIRONMENT=production`)
+- ReDoc: <http://127.0.0.1:8000/redoc>
+
+## Environment variables
+
+| Variable | Required | Default | Purpose |
+| --- | --- | --- | --- |
+| `DATABASE_URL` | no | `sqlite:///./aura_fragrance.db` | SQLAlchemy database URL (SQLite or PostgreSQL) |
+| `ENVIRONMENT` | no | `development` | Set to `production` to disable `/docs`, `/redoc`, `/openapi.json` and enable HSTS |
+| `FRONTEND_URL` | no | `http://localhost:3000` | CORS allow-list, comma-separated origins |
+| `ADMIN_EMAIL` | for admin seed | - | Email of the first admin account |
+| `ADMIN_PASSWORD` | for admin seed | - | Password of the first admin account (min 8 chars, never commit it) |
+| `JWT_PRIVATE_KEY` / `JWT_PUBLIC_KEY` | no | key files | PEM contents as env alternative to `*.pem` files |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | no | `120` | JWT lifetime |
+| `SENDER_EMAIL` | for OTP | - | Gmail address used to send OTP mails |
+| `APP_PASSWORD` | for OTP | - | Gmail app password |
+| `TRUST_PROXY` | no | `false` | Set `true` only behind Vercel/nginx so `X-Forwarded-For` is trusted for rate limiting |
+| `RATE_LIMIT_ENABLED` | no | `true` | Set `false` only for local debugging |
+| `LOG_LEVEL` | no | `INFO` | Python logging level |
+
+## Tests
+
+```bash
+pytest -q
+```
+
+The suite runs in-process with `fastapi.testclient` (no server required) and
+covers authentication, RBAC, catalogue, cart, checkout (stock, coupons),
+OTP/password reset, contact and account blocking.
+
+## API contract notes (for the frontend / integration team)
+
+- `POST /register` no longer accepts a `role` field - every self-registered
+  account is a `customer`. Admin accounts are created via `ADMIN_EMAIL` /
+  `ADMIN_PASSWORD` on startup.
+- `POST /reset-password` now requires an `otp` field. Flow:
+  `POST /send-otp` -> user receives code -> `POST /reset-password`
+  with `{email, new_password, otp}`.
+- `POST /orders/checkout` accepts an optional `coupon_code`; the discount is
+  computed server-side and returned as `discount` / `total_amount`.
+- `GET /products`, `/admin/orders`, `/admin/customers`, `/admin/inquiries`
+  accept `skip` and `limit` (max 100, default 100).
+- Login uses OAuth2 form encoding (`application/x-www-form-urlencoded`
+  fields `username` and `password`), not JSON.
+
+## Security notes
+
+- Passwords: bcrypt (72-byte limit documented), minimum 8 characters enforced
+  by schema validation.
+- JWT: ES256 (P-256) keys, `iat` + `exp` claims. Keys live in git-ignored
+  `*.pem` files or environment variables - never in the repository.
+- Rate limits: login 5/min, register 10/min, reset-password 10/min,
+  send-otp 5/min, verify-otp 10/min, contact 5/min (per client IP).
+- OTP codes: `secrets`-based, 5 minute TTL, 5 attempts max, single-use.
+- Checkout: single transaction with conditional stock UPDATE to prevent
+  overselling under concurrency.
+- The OTP store is in-memory; multi-worker/serverless deployments should
+  move it to Redis.
+
+## Project structure
+
+```
+main.py          FastAPI app, routes, schemas, RBAC
+auth.py          Password hashing + ES256 JWT helpers
+models.py        SQLAlchemy table definitions
+database.py      Engine/session setup + lightweight startup migration
+otp_service.py   OTP generation, SMTP delivery, verification
+generate_keys.py Creates the JWT key pair
+test_api.py      End-to-end pytest suite
+```
+
+## License
+
+See [LICENSE](LICENSE).
