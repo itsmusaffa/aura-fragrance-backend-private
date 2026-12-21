@@ -188,6 +188,11 @@ class PasswordResetRequest(BaseModel):
     otp: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
 
 
+class PasswordChange(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
 class PerfumeCreate(BaseModel):
     name: str = Field(min_length=1, max_length=150)
     brand_name: str = Field(min_length=1, max_length=100)
@@ -352,6 +357,27 @@ def reset_password(
     user.hashed_password = auth.get_password_hash(data.new_password)
     db.commit()
     return {"message": "Password reset successfully."}
+
+
+@app.put("/change-password", tags=["Authentication"])
+@limiter.limit("5/minute")
+def change_password(
+    request: Request,
+    data: PasswordChange,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Change the signed-in user's password after verifying the old one."""
+    if not auth.verify_password(data.current_password, current_user.hashed_password):
+        raise HTTPException(status_code=400, detail="Current password is incorrect")
+    if data.new_password == data.current_password:
+        raise HTTPException(
+            status_code=400,
+            detail="New password must be different from the current password",
+        )
+    current_user.hashed_password = auth.get_password_hash(data.new_password)
+    db.commit()
+    return {"message": "Password changed successfully."}
 
 
 @app.get("/profile", tags=["Customer"])
@@ -747,6 +773,52 @@ def get_my_orders(
     ]
 
 
+def _order_detail(order: models.Order) -> dict:
+    """Serialize one order with its line items (shared by user + admin)."""
+    items = [
+        {
+            "order_item_id": item.id,
+            "perfume_id": item.perfume_id,
+            "name": item.perfume.name if item.perfume else None,
+            "image_url": item.perfume.image_url if item.perfume else None,
+            "quantity": item.quantity,
+            "price_at_purchase": float(item.price_at_purchase),
+            "line_total": float(item.price_at_purchase * item.quantity),
+        }
+        for item in order.items
+    ]
+    return {
+        "order_id": order.id,
+        "status": order.status,
+        "total_amount": float(order.total_amount),
+        "discount_amount": float(order.discount_amount or Decimal("0")),
+        "coupon_code": order.coupon_code,
+        "shipping_address": order.shipping_address,
+        "created_at": order.created_at,
+        "items": items,
+    }
+
+
+@app.get("/orders/{order_id}", tags=["Cart & Orders"])
+def get_order_detail(
+    order_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """One order with line items - own orders only (others' -> 404)."""
+    order = (
+        db.query(models.Order)
+        .filter(
+            models.Order.id == order_id,
+            models.Order.user_id == current_user.id,
+        )
+        .first()
+    )
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    return _order_detail(order)
+
+
 @app.put("/orders/{order_id}/cancel", tags=["Cart & Orders"])
 def cancel_order(
     order_id: int,
@@ -966,6 +1038,26 @@ def get_all_orders(
         }
         for o in orders
     ]
+
+
+@app.get("/admin/orders/{order_id}", tags=["Admin Panel"])
+def get_admin_order_detail(
+    order_id: int,
+    db: Session = Depends(get_db),
+    admin: models.User = Depends(get_admin_user),
+):
+    """Full order detail for admins: line items + customer contact info."""
+    order = db.query(models.Order).filter(models.Order.id == order_id).first()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    detail = _order_detail(order)
+    detail["customer"] = {
+        "id": order.user.id if order.user else None,
+        "full_name": order.user.full_name if order.user else None,
+        "email": order.user.email if order.user else None,
+        "phone": order.user.phone if order.user else None,
+    }
+    return detail
 
 
 # Canonical spelling for every status the order lifecycle may hold.

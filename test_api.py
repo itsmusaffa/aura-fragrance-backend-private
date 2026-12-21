@@ -1025,3 +1025,135 @@ class TestAdminOrderStatus:
             "/orders/my", headers=auth_header(customer["token"])
         ).json()
         assert orders[0]["status"] == "Confirmed"
+
+
+# ========================= ORDER DETAIL =========================
+class TestOrderDetail:
+    def test_customer_order_detail_includes_items(
+        self, client, admin_token, customer
+    ):
+        product_id, order_id = place_order(
+            client, admin_token, customer, stock=10, quantity=3
+        )
+        response = client.get(
+            f"/orders/{order_id}", headers=auth_header(customer["token"])
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["order_id"] == order_id
+        assert body["status"] == "Pending"
+        assert body["shipping_address"] == "Banani, Dhaka"
+        assert len(body["items"]) == 1
+
+        item = body["items"][0]
+        assert item["perfume_id"] == product_id
+        assert item["quantity"] == 3
+        assert item["price_at_purchase"] == 100.0
+        assert item["line_total"] == 300.0
+        assert body["total_amount"] == 300.0
+
+    def test_order_detail_not_owned_returns_404(
+        self, client, admin_token, customer
+    ):
+        _, order_id = place_order(client, admin_token, customer)
+        intruder_email = "nosy@example.com"
+        register_user(client, intruder_email)
+        intruder_token = login(client, intruder_email, "Password123!")[
+            "access_token"
+        ]
+        response = client.get(
+            f"/orders/{order_id}", headers=auth_header(intruder_token)
+        )
+        assert response.status_code == 404
+
+    def test_order_detail_missing_returns_404(self, client, customer):
+        response = client.get(
+            "/orders/999999", headers=auth_header(customer["token"])
+        )
+        assert response.status_code == 404
+
+    def test_admin_order_detail_includes_customer_and_items(
+        self, client, admin_token, customer
+    ):
+        product_id, order_id = place_order(
+            client, admin_token, customer, stock=10, quantity=3
+        )
+        response = client.get(
+            f"/admin/orders/{order_id}", headers=auth_header(admin_token)
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["customer"]["email"] == customer["email"]
+        assert body["customer"]["full_name"] == "Test User"
+        assert len(body["items"]) == 1
+        assert body["items"][0]["perfume_id"] == product_id
+
+    def test_customer_cannot_use_admin_order_detail(
+        self, client, admin_token, customer
+    ):
+        _, order_id = place_order(client, admin_token, customer)
+        response = client.get(
+            f"/admin/orders/{order_id}",
+            headers=auth_header(customer["token"]),
+        )
+        assert response.status_code == 403
+
+
+# ========================= CHANGE PASSWORD =========================
+class TestChangePassword:
+    def test_change_password_success(self, client, customer):
+        response = client.put(
+            "/change-password",
+            json={
+                "current_password": "Password123!",
+                "new_password": "NewPass456!",
+            },
+            headers=auth_header(customer["token"]),
+        )
+        assert response.status_code == 200, response.text
+        # Old password stops working, the new one works.
+        login(client, customer["email"], "NewPass456!")
+
+    def test_change_password_wrong_current(self, client, customer):
+        response = client.put(
+            "/change-password",
+            json={
+                "current_password": "WrongPass1!",
+                "new_password": "NewPass456!",
+            },
+            headers=auth_header(customer["token"]),
+        )
+        assert response.status_code == 400
+        assert response.json()["detail"] == "Current password is incorrect"
+        # Password unchanged: the original still logs in.
+        login(client, customer["email"], "Password123!")
+
+    def test_change_password_rejects_short_new(self, client, customer):
+        response = client.put(
+            "/change-password",
+            json={"current_password": "Password123!", "new_password": "abc"},
+            headers=auth_header(customer["token"]),
+        )
+        assert response.status_code == 422
+
+    def test_change_password_rejects_same_password(self, client, customer):
+        response = client.put(
+            "/change-password",
+            json={
+                "current_password": "Password123!",
+                "new_password": "Password123!",
+            },
+            headers=auth_header(customer["token"]),
+        )
+        assert response.status_code == 400
+        assert "different" in response.json()["detail"]
+
+    def test_change_password_requires_auth(self, client):
+        response = client.put(
+            "/change-password",
+            json={
+                "current_password": "Password123!",
+                "new_password": "NewPass456!",
+            },
+        )
+        assert response.status_code == 401
