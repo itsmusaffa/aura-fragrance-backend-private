@@ -91,9 +91,10 @@ OTP/password reset, contact and account blocking.
   via `PUT /orders/{order_id}/cancel` until the store confirms the order.
 - `PUT /admin/orders/{order_id}/status` (admin only) moves an order through
   `Pending` / `Confirmed` / `Shipped` / `Delivered` / `Cancelled`
-  (case-insensitive input). Cancelling restores stock exactly once;
-  reactivating a `Cancelled` order re-reserves stock and returns `400`
-  when stock is insufficient.
+  (case-insensitive input). Cancelling restores stock exactly once, and
+  reactivating a `Cancelled` order re-reserves stock exactly once as well
+  (atomic claim, safe under concurrent requests); reactivation returns
+  `400` when stock is insufficient.
 - `PUT /orders/{order_id}/cancel` cancels an order **only when its status is
   `Pending`**; `Confirmed` / `Shipped` / `Delivered` orders return `400`
   ("Order cannot be cancelled once confirmed"). A successful cancel restores
