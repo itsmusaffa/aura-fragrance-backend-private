@@ -1,8 +1,25 @@
-﻿from typing import Optional, List
-from datetime import datetime
-from sqlalchemy import String, Text, Float, Integer, Boolean, ForeignKey, DateTime
+"""Database table definitions (SQLAlchemy 2.0 typed ORM)."""
+from datetime import datetime, timezone
+from decimal import Decimal
+from typing import List, Optional
+
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Integer,
+    Numeric,
+    String,
+    Text,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+
 from database import Base
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
 
 class User(Base):
     __tablename__ = "users"
@@ -14,10 +31,15 @@ class User(Base):
     address: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     role: Mapped[str] = mapped_column(String(20), default="customer")
     blocked: Mapped[bool] = mapped_column(Boolean, default=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow
+    )
 
-    cart_items: Mapped[List["CartItem"]] = relationship(back_populates="user")
+    cart_items: Mapped[List["CartItem"]] = relationship(
+        back_populates="user", cascade="all, delete-orphan", passive_deletes=True
+    )
     orders: Mapped[List["Order"]] = relationship(back_populates="user")
+
 
 class Category(Base):
     __tablename__ = "categories"
@@ -25,61 +47,86 @@ class Category(Base):
     name: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
     perfumes: Mapped[List["Perfume"]] = relationship(back_populates="category")
 
+
 class Brand(Base):
     __tablename__ = "brands"
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
     name: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
     perfumes: Mapped[List["Perfume"]] = relationship(back_populates="brand")
 
+
 class Perfume(Base):
     __tablename__ = "perfumes"
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
     name: Mapped[str] = mapped_column(String(150), nullable=False)
     gender: Mapped[str] = mapped_column(String(20), nullable=False)
-    price: Mapped[float] = mapped_column(Float, nullable=False)
+    # Money is stored as NUMERIC(10,2), never binary float, to avoid rounding
+    # errors in prices and totals.
+    price: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
     size_ml: Mapped[int] = mapped_column(Integer, default=100)
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     image_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     stock: Mapped[int] = mapped_column(Integer, default=0)
 
-    category_id: Mapped[int] = mapped_column(ForeignKey("categories.id"))
-    brand_id: Mapped[int] = mapped_column(ForeignKey("brands.id"))
+    category_id: Mapped[int] = mapped_column(
+        ForeignKey("categories.id", ondelete="RESTRICT")
+    )
+    brand_id: Mapped[int] = mapped_column(ForeignKey("brands.id", ondelete="RESTRICT"))
 
     category: Mapped["Category"] = relationship(back_populates="perfumes")
     brand: Mapped["Brand"] = relationship(back_populates="perfumes")
 
+
 class CartItem(Base):
     __tablename__ = "cart_items"
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
-    perfume_id: Mapped[int] = mapped_column(ForeignKey("perfumes.id"))
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    perfume_id: Mapped[int] = mapped_column(
+        ForeignKey("perfumes.id", ondelete="CASCADE")
+    )
     quantity: Mapped[int] = mapped_column(Integer, default=1)
 
     user: Mapped["User"] = relationship(back_populates="cart_items")
     perfume: Mapped["Perfume"] = relationship()
 
+
 class Order(Base):
     __tablename__ = "orders"
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
-    total_amount: Mapped[float] = mapped_column(Float, nullable=False)
+    total_amount: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    discount_amount: Mapped[Decimal] = mapped_column(
+        Numeric(10, 2), nullable=False, default=Decimal("0")
+    )
+    coupon_code: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
     shipping_address: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(String(30), default="Pending")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow
+    )
 
     user: Mapped["User"] = relationship(back_populates="orders")
-    items: Mapped[List["OrderItem"]] = relationship(back_populates="order")
+    items: Mapped[List["OrderItem"]] = relationship(
+        back_populates="order", cascade="all, delete-orphan"
+    )
+
 
 class OrderItem(Base):
     __tablename__ = "order_items"
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
-    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"))
-    perfume_id: Mapped[int] = mapped_column(ForeignKey("perfumes.id"))
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id", ondelete="CASCADE"))
+    # Order history must survive product deletion -> restrict, never cascade.
+    perfume_id: Mapped[int] = mapped_column(
+        ForeignKey("perfumes.id", ondelete="RESTRICT")
+    )
     quantity: Mapped[int] = mapped_column(Integer, nullable=False)
-    price_at_purchase: Mapped[float] = mapped_column(Float, nullable=False)
+    price_at_purchase: Mapped[Decimal] = mapped_column(
+        Numeric(10, 2), nullable=False
+    )
 
     order: Mapped["Order"] = relationship(back_populates="items")
     perfume: Mapped["Perfume"] = relationship()
+
 
 class ContactMessage(Base):
     __tablename__ = "contact_messages"
@@ -88,4 +135,6 @@ class ContactMessage(Base):
     email: Mapped[str] = mapped_column(String(100), nullable=False)
     subject: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
     message: Mapped[str] = mapped_column(Text, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow
+    )

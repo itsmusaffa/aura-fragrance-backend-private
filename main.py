@@ -1,46 +1,140 @@
-﻿import os
-from fastapi import FastAPI, Depends, HTTPException, Request
+"""Aura Fragrance World - integrated production API (FastAPI)."""
+import logging
+import os
+from contextlib import asynccontextmanager
+from decimal import Decimal
+from typing import Optional
+
+import jwt
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
-from sqlalchemy.orm import Session
-from pydantic import BaseModel
-from typing import Optional
-from jose import JWTError, jwt
-
+from pydantic import BaseModel, Field
 from slowapi import Limiter, _rate_limit_exceeded_handler
-from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
+from sqlalchemy.orm import Session
 
-import models, auth
-from database import engine, get_db, SessionLocal
+import auth
+import models
+import otp_service
+from database import SessionLocal, engine, ensure_order_columns, get_db
 
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(name)s %(levelname)s %(message)s",
+)
+logger = logging.getLogger("aura")
+
+# ---------------------------------------------------------------------------
+# Schema bootstrap (+ lightweight migration for pre-existing databases)
+# ---------------------------------------------------------------------------
 models.Base.metadata.create_all(bind=engine)
+ensure_order_columns()
+
+
+# ---------------------------------------------------------------------------
+# Startup: seed the first admin account from environment configuration.
+# No credentials are hard-coded in the repository.
+# ---------------------------------------------------------------------------
+def seed_default_admin() -> None:
+    admin_email = os.getenv("ADMIN_EMAIL", "").strip().lower()
+    admin_password = os.getenv("ADMIN_PASSWORD", "")
+    if not admin_email or not admin_password:
+        logger.warning(
+            "ADMIN_EMAIL / ADMIN_PASSWORD not set - skipping admin seed. "
+            "Set both to create the first admin account."
+        )
+        return
+    if len(admin_password) < 8:
+        logger.error("ADMIN_PASSWORD must be at least 8 characters - skipping admin seed.")
+        return
+
+    db = SessionLocal()
+    try:
+        if db.query(models.User).filter(models.User.email == admin_email).first():
+            return
+        admin_user = models.User(
+            full_name=os.getenv("ADMIN_NAME", "Store Admin"),
+            email=admin_email,
+            hashed_password=auth.get_password_hash(admin_password),
+            phone=os.getenv("ADMIN_PHONE"),
+            address=os.getenv("ADMIN_ADDRESS"),
+            role="admin",
+            blocked=False,
+        )
+        db.add(admin_user)
+        db.commit()
+        logger.info("Seeded default admin account for %s", admin_email)
+    finally:
+        db.close()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    seed_default_admin()
+    yield
+
 
 is_prod = os.getenv("ENVIRONMENT") == "production"
 app = FastAPI(
     title="Aura Fragrance World - Integrated Production API",
     docs_url=None if is_prod else "/docs",
     redoc_url=None if is_prod else "/redoc",
-    openapi_url=None if is_prod else "/openapi.json"
+    openapi_url=None if is_prod else "/openapi.json",
+    lifespan=lifespan,
 )
 
-limiter = Limiter(key_func=get_remote_address)
+# ---------------------------------------------------------------------------
+# Rate limiting
+# ---------------------------------------------------------------------------
+def client_address(request: Request) -> str:
+    """Rate-limit key = client IP.
+
+    X-Forwarded-For is only trusted when TRUST_PROXY is explicitly enabled;
+    otherwise a client could spoof the header to rotate its own key.
+    """
+    if os.getenv("TRUST_PROXY", "").strip().lower() in {"1", "true", "yes"}:
+        forwarded = request.headers.get("X-Forwarded-For")
+        if forwarded:
+            return forwarded.split(",")[0].strip()
+    return get_remote_address(request)
+
+
+limiter = Limiter(
+    key_func=client_address,
+    enabled=os.getenv("RATE_LIMIT_ENABLED", "true").strip().lower()
+    not in {"0", "false", "no"},
+)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)  # type: ignore
+
 
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
     response = await call_next(request)
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Content-Security-Policy"] = "default-src 'self'"
+    if is_prod:
+        response.headers["Strict-Transport-Security"] = (
+            "max-age=31536000; includeSubDomains"
+        )
     return response
 
 
+allowed_origins = [
+    origin.strip()
+    for origin in os.getenv("FRONTEND_URL", "http://localhost:3000").split(",")
+    if origin.strip()
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[os.getenv("FRONTEND_URL", "http://localhost:3000")],
+    allow_origins=allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -48,105 +142,133 @@ app.add_middleware(
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="login")
 
-# Auto-seed default Admin matching Frontend (admin@aurafragrance.com / AuraAdmin@2026)
-@app.on_event("startup")
-def seed_default_admin():
-    db = SessionLocal()
-    try:
-        admin_email = "admin@aurafragrance.com"
-        if not db.query(models.User).filter(models.User.email == admin_email).first():
-            admin_user = models.User(
-                full_name="Aura Store Admin",
-                email=admin_email,
-                hashed_password=auth.get_password_hash("AuraAdmin@2026"),
-                phone="+880 1700-000000",
-                address="Banani, Dhaka, Bangladesh",
-                role="admin",
-                blocked=False
-            )
-            db.add(admin_user)
-            db.commit()
-    finally:
-        db.close()
+# ---------------------------------------------------------------------------
+# Server-side coupon table (shared by /coupons/validate and checkout so the
+# client can never dictate the discount amount).
+# ---------------------------------------------------------------------------
+COUPONS: dict[str, Decimal] = {
+    "AURA10": Decimal("0.10"),
+    "LUXURY15": Decimal("0.15"),
+    "WELCOME20": Decimal("0.20"),
+}
 
-# ================= PYDANTIC SCHEMAS =================
+
+def resolve_coupon(code: str, subtotal: Decimal) -> tuple[str, Decimal]:
+    normalized = code.strip().upper()
+    rate = COUPONS.get(normalized)
+    if rate is None:
+        raise HTTPException(status_code=400, detail="Invalid or expired coupon code")
+    discount = (subtotal * rate).quantize(Decimal("0.01"))
+    return normalized, discount
+
+
+# ============================= PYDANTIC SCHEMAS =============================
 class UserRegister(BaseModel):
-    full_name: str
-    email: str
-    password: str
-    phone: Optional[str] = None
-    address: Optional[str] = None
-    role: str = "customer"
+    # NOTE: `role` is intentionally absent. The server always creates
+    # customers; privilege changes must never come from the client.
+    full_name: str = Field(min_length=1, max_length=100)
+    email: str = Field(min_length=5, max_length=100)
+    password: str = Field(min_length=8, max_length=128)
+    phone: Optional[str] = Field(default=None, max_length=20)
+    address: Optional[str] = Field(default=None, max_length=500)
+
 
 class ProfileUpdate(BaseModel):
-    full_name: Optional[str] = None
-    phone: Optional[str] = None
-    address: Optional[str] = None
+    full_name: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    phone: Optional[str] = Field(default=None, max_length=20)
+    address: Optional[str] = Field(default=None, max_length=500)
+
 
 class PasswordResetRequest(BaseModel):
-    email: str
-    new_password: str
+    email: str = Field(min_length=5, max_length=100)
+    new_password: str = Field(min_length=8, max_length=128)
+    otp: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
+
 
 class PerfumeCreate(BaseModel):
-    name: str
-    brand_name: str
-    category_name: str
+    name: str = Field(min_length=1, max_length=150)
+    brand_name: str = Field(min_length=1, max_length=100)
+    category_name: str = Field(min_length=1, max_length=100)
     gender: str
-    price: float
-    size_ml: int = 100
-    description: Optional[str] = None
-    image_url: Optional[str] = None
-    stock: int
+    price: float = Field(gt=0, le=1_000_000)
+    size_ml: int = Field(default=100, gt=0, le=5000)
+    description: Optional[str] = Field(default=None, max_length=5000)
+    image_url: Optional[str] = Field(default=None, max_length=500)
+    stock: int = Field(ge=0)
+
 
 class PerfumeUpdate(BaseModel):
-    name: Optional[str] = None
-    price: Optional[float] = None
-    stock: Optional[int] = None
-    description: Optional[str] = None
-    image_url: Optional[str] = None
+    name: Optional[str] = Field(default=None, min_length=1, max_length=150)
+    price: Optional[float] = Field(default=None, gt=0, le=1_000_000)
+    stock: Optional[int] = Field(default=None, ge=0)
+    description: Optional[str] = Field(default=None, max_length=5000)
+    image_url: Optional[str] = Field(default=None, max_length=500)
+
 
 class CartAdd(BaseModel):
     perfume_id: int
-    quantity: int = 1
+    quantity: int = Field(default=1, ge=1, le=20)
+
 
 class OrderCheckout(BaseModel):
-    shipping_address: str
+    shipping_address: str = Field(min_length=5, max_length=500)
+    coupon_code: Optional[str] = Field(default=None, max_length=20)
+
 
 class ContactCreate(BaseModel):
-    name: str
-    email: str
-    subject: Optional[str] = "General Inquiry"
-    message: str
+    name: str = Field(min_length=1, max_length=100)
+    email: str = Field(min_length=5, max_length=100)
+    subject: Optional[str] = Field(default="General Inquiry", max_length=200)
+    message: str = Field(min_length=1, max_length=5000)
+
 
 class CouponValidate(BaseModel):
-    code: str
-    subtotal: float
+    code: str = Field(min_length=1, max_length=20)
+    subtotal: float = Field(ge=0)
 
-# ================= AUTH & RBAC =================
-def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)):
+
+class OTPRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=100)
+
+
+class OTPVerify(BaseModel):
+    email: str = Field(min_length=5, max_length=100)
+    otp: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
+
+
+# ============================= AUTH & RBAC =============================
+def get_current_user(
+    token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)
+):
     try:
-        payload = jwt.decode(token, auth.SECRET_KEY, algorithms=[auth.ALGORITHM])
+        payload = auth.decode_access_token(token)
         email = payload.get("sub")
         if not isinstance(email, str):
             raise HTTPException(status_code=401, detail="Invalid token")
-    except JWTError:
+    except jwt.PyJWTError:
         raise HTTPException(status_code=401, detail="Token expired or invalid")
-    
+
     user = db.query(models.User).filter(models.User.email == email).first()
     if user is None:
         raise HTTPException(status_code=401, detail="User not found")
     if user.blocked:
-        raise HTTPException(status_code=403, detail="Your account has been suspended by the store administrator.")
+        raise HTTPException(
+            status_code=403,
+            detail="Your account has been suspended by the store administrator.",
+        )
     return user
+
 
 def get_admin_user(current_user: models.User = Depends(get_current_user)):
     if current_user.role != "admin":
         raise HTTPException(status_code=403, detail="Access denied: Admins only")
     return current_user
 
-# ================= 1. AUTHENTICATION, PROFILE & PASSWORD RESET =================
+
+# ============ 1. AUTHENTICATION, PROFILE & PASSWORD RESET ============
 @app.post("/register", tags=["Authentication"])
-def register(user: UserRegister, db: Session = Depends(get_db)):
+@limiter.limit("10/minute")
+def register(request: Request, user: UserRegister, db: Session = Depends(get_db)):
     email = user.email.strip().lower()
     if db.query(models.User).filter(models.User.email == email).first():
         raise HTTPException(status_code=400, detail="Email is already registered.")
@@ -156,7 +278,7 @@ def register(user: UserRegister, db: Session = Depends(get_db)):
         hashed_password=auth.get_password_hash(user.password),
         phone=user.phone,
         address=user.address,
-        role=user.role
+        role="customer",  # never trust the client for privilege decisions
     )
     db.add(new_user)
     db.commit()
@@ -165,30 +287,59 @@ def register(user: UserRegister, db: Session = Depends(get_db)):
         "id": new_user.id,
         "full_name": new_user.full_name,
         "email": new_user.email,
-        "role": new_user.role
+        "role": new_user.role,
     }
+
 
 @app.post("/login", tags=["Authentication"])
 @limiter.limit("5/minute")
-def login(request: Request, form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
-
+def login(
+    request: Request,
+    form_data: OAuth2PasswordRequestForm = Depends(),
+    db: Session = Depends(get_db),
+):
     email = form_data.username.strip().lower()
     user = db.query(models.User).filter(models.User.email == email).first()
     if user is None or not auth.verify_password(form_data.password, user.hashed_password):
         raise HTTPException(status_code=401, detail="Invalid email or password.")
     if user.blocked:
-        raise HTTPException(status_code=403, detail="Your account has been suspended by the store administrator.")
+        raise HTTPException(
+            status_code=403,
+            detail="Your account has been suspended by the store administrator.",
+        )
     token = auth.create_access_token(data={"sub": user.email, "role": user.role})
-    return {"access_token": token, "token_type": "bearer", "role": user.role, "full_name": user.full_name}
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "role": user.role,
+        "full_name": user.full_name,
+    }
+
 
 @app.post("/reset-password", tags=["Authentication"])
-def reset_password(data: PasswordResetRequest, db: Session = Depends(get_db)):
-    user = db.query(models.User).filter(models.User.email == data.email.strip().lower()).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="No account found with this email.")
+@limiter.limit("10/minute")
+def reset_password(
+    request: Request, data: PasswordResetRequest, db: Session = Depends(get_db)
+):
+    """Reset a password only after proving mailbox ownership via OTP.
+
+    Without the OTP anyone knowing an email could take over the account, so
+    the code issued by /send-otp is mandatory here.
+    """
+    email = data.email.strip().lower()
+    if not otp_service.verify_otp_code(email, data.otp):
+        raise HTTPException(status_code=400, detail="Invalid or expired OTP code")
+
+    user = db.query(models.User).filter(models.User.email == email).first()
+    if user is None:
+        # Do not reveal whether the account exists.
+        return {
+            "message": "If an account with this email exists, it has been reset."
+        }
     user.hashed_password = auth.get_password_hash(data.new_password)
     db.commit()
     return {"message": "Password reset successfully."}
+
 
 @app.get("/profile", tags=["Customer"])
 def get_profile(current_user: models.User = Depends(get_current_user)):
@@ -199,14 +350,22 @@ def get_profile(current_user: models.User = Depends(get_current_user)):
         "phone": current_user.phone,
         "address": current_user.address,
         "role": current_user.role,
-        "blocked": current_user.blocked
+        "blocked": current_user.blocked,
     }
 
+
 @app.put("/profile", tags=["Customer"])
-def update_profile(data: ProfileUpdate, db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user)):
-    if data.full_name is not None: current_user.full_name = data.full_name
-    if data.phone is not None: current_user.phone = data.phone
-    if data.address is not None: current_user.address = data.address
+def update_profile(
+    data: ProfileUpdate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    if data.full_name is not None:
+        current_user.full_name = data.full_name.strip()
+    if data.phone is not None:
+        current_user.phone = data.phone
+    if data.address is not None:
+        current_user.address = data.address
     db.commit()
     db.refresh(current_user)
     return {
@@ -215,24 +374,29 @@ def update_profile(data: ProfileUpdate, db: Session = Depends(get_db), current_u
         "email": current_user.email,
         "phone": current_user.phone,
         "address": current_user.address,
-        "role": current_user.role
+        "role": current_user.role,
     }
 
-# ================= 2. PUBLIC STOREFRONT & CONTACT =================
+
+# ==================== 2. PUBLIC STOREFRONT & CONTACT ====================
 @app.get("/categories", tags=["Public Store"])
 def get_all_categories(db: Session = Depends(get_db)):
     return db.query(models.Category).all()
 
+
 @app.get("/brands", tags=["Public Store"])
 def get_all_brands(db: Session = Depends(get_db)):
     return db.query(models.Brand).all()
+
 
 @app.get("/products", tags=["Public Store"])
 def get_products(
     category: Optional[str] = None,
     brand: Optional[str] = None,
     gender: Optional[str] = None,
-    db: Session = Depends(get_db)
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=100),
+    db: Session = Depends(get_db),
 ):
     query = db.query(models.Perfume)
     if category:
@@ -241,8 +405,8 @@ def get_products(
         query = query.join(models.Brand).filter(models.Brand.name.ilike(brand))
     if gender:
         query = query.filter(models.Perfume.gender.ilike(gender))
-        
-    perfumes = query.all()
+
+    perfumes = query.offset(skip).limit(limit).all()
     return [
         {
             "id": p.id,
@@ -254,18 +418,29 @@ def get_products(
             "size_ml": p.size_ml,
             "description": p.description,
             "image_url": p.image_url,
-            "stock": p.stock
+            "stock": p.stock,
         }
         for p in perfumes
     ]
 
+
 @app.get("/products/men", tags=["Public Store"])
-def get_men_perfumes(db: Session = Depends(get_db)):
-    return get_products(gender="Men", db=db)
+def get_men_perfumes(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=100),
+    db: Session = Depends(get_db),
+):
+    return get_products(gender="Men", skip=skip, limit=limit, db=db)
+
 
 @app.get("/products/women", tags=["Public Store"])
-def get_women_perfumes(db: Session = Depends(get_db)):
-    return get_products(gender="Women", db=db)
+def get_women_perfumes(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=100),
+    db: Session = Depends(get_db),
+):
+    return get_products(gender="Women", skip=skip, limit=limit, db=db)
+
 
 @app.get("/products/{perfume_id}", tags=["Public Store"])
 def get_single_perfume(perfume_id: int, db: Session = Depends(get_db)):
@@ -282,153 +457,264 @@ def get_single_perfume(perfume_id: int, db: Session = Depends(get_db)):
         "size_ml": p.size_ml,
         "description": p.description,
         "image_url": p.image_url,
-        "stock": p.stock
+        "stock": p.stock,
     }
 
+
 @app.post("/contact", tags=["Public Store"])
-def submit_contact_message(data: ContactCreate, db: Session = Depends(get_db)):
+@limiter.limit("5/minute")
+def submit_contact_message(
+    request: Request, data: ContactCreate, db: Session = Depends(get_db)
+):
     msg = models.ContactMessage(
         name=data.name,
         email=data.email,
         subject=data.subject,
-        message=data.message
+        message=data.message,
     )
     db.add(msg)
     db.commit()
     return {"message": "Thank you! Your inquiry has been received."}
 
-# ================= 3. SHOPPING CART, COUPON & CHECKOUT =================
+
+# ============ 3. SHOPPING CART, COUPON & CHECKOUT ============
 @app.post("/cart", tags=["Cart & Orders"])
-def add_to_cart(item: CartAdd, db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user)):
+def add_to_cart(
+    item: CartAdd,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
     perfume = db.query(models.Perfume).filter(models.Perfume.id == item.perfume_id).first()
     if not perfume:
         raise HTTPException(status_code=404, detail="Perfume not found")
-    if perfume.stock < item.quantity:
+
+    existing = (
+        db.query(models.CartItem)
+        .filter(
+            models.CartItem.user_id == current_user.id,
+            models.CartItem.perfume_id == item.perfume_id,
+        )
+        .first()
+    )
+    # Stock must cover the *combined* quantity, not only this request.
+    requested = (existing.quantity if existing else 0) + item.quantity
+    if perfume.stock < requested:
         raise HTTPException(status_code=400, detail="Insufficient stock available")
 
-    existing = db.query(models.CartItem).filter(
-        models.CartItem.user_id == current_user.id,
-        models.CartItem.perfume_id == item.perfume_id
-    ).first()
-
     if existing:
-        existing.quantity += item.quantity
+        existing.quantity = requested
     else:
-        new_item = models.CartItem(user_id=current_user.id, perfume_id=item.perfume_id, quantity=item.quantity)
-        db.add(new_item)
-
+        db.add(
+            models.CartItem(
+                user_id=current_user.id,
+                perfume_id=item.perfume_id,
+                quantity=item.quantity,
+            )
+        )
     db.commit()
     return {"message": "Added to cart successfully"}
 
+
 @app.get("/cart", tags=["Cart & Orders"])
-def view_cart(db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user)):
-    items = db.query(models.CartItem).filter(models.CartItem.user_id == current_user.id).all()
+def view_cart(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    items = (
+        db.query(models.CartItem)
+        .filter(models.CartItem.user_id == current_user.id)
+        .all()
+    )
     cart_data = []
-    total_price = 0.0
+    total_price = Decimal("0")
     for c in items:
         subtotal = c.perfume.price * c.quantity
         total_price += subtotal
-        cart_data.append({
-            "cart_item_id": c.id,
-            "perfume_id": c.perfume.id,
-            "name": c.perfume.name,
-            "price": c.perfume.price,
-            "quantity": c.quantity,
-            "subtotal": subtotal,
-            "image_url": c.perfume.image_url
-        })
-    return {"items": cart_data, "total_price": total_price}
+        cart_data.append(
+            {
+                "cart_item_id": c.id,
+                "perfume_id": c.perfume.id,
+                "name": c.perfume.name,
+                "price": float(c.perfume.price),
+                "quantity": c.quantity,
+                "subtotal": float(subtotal),
+                "image_url": c.perfume.image_url,
+            }
+        )
+    return {"items": cart_data, "total_price": float(total_price)}
+
 
 @app.delete("/cart/{cart_item_id}", tags=["Cart & Orders"])
-def remove_from_cart(cart_item_id: int, db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user)):
-    cart_item = db.query(models.CartItem).filter(
-        models.CartItem.id == cart_item_id,
-        models.CartItem.user_id == current_user.id
-    ).first()
+def remove_from_cart(
+    cart_item_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    cart_item = (
+        db.query(models.CartItem)
+        .filter(
+            models.CartItem.id == cart_item_id,
+            models.CartItem.user_id == current_user.id,
+        )
+        .first()
+    )
     if not cart_item:
         raise HTTPException(status_code=404, detail="Cart item not found")
     db.delete(cart_item)
     db.commit()
     return {"message": "Item removed from cart"}
 
+
 @app.post("/coupons/validate", tags=["Cart & Orders"])
-def validate_coupon(data: CouponValidate):
-    coupons = {"AURA10": 0.10, "LUXURY15": 0.15, "WELCOME20": 0.20}
-    code = data.code.strip().upper()
-    if code not in coupons:
-        raise HTTPException(status_code=400, detail="Invalid or expired coupon code")
-    discount = round(data.subtotal * coupons[code], 2)
-    return {"code": code, "discount": discount, "final_total": round(data.subtotal - discount, 2)}
+@limiter.limit("30/minute")
+def validate_coupon(request: Request, data: CouponValidate):
+    subtotal = Decimal(str(data.subtotal)).quantize(Decimal("0.01"))
+    code, discount = resolve_coupon(data.code, subtotal)
+    return {
+        "code": code,
+        "discount": float(discount),
+        "final_total": float(subtotal - discount),
+    }
+
 
 @app.post("/orders/checkout", tags=["Cart & Orders"])
-def checkout_order(data: OrderCheckout, db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user)):
-    cart_items = db.query(models.CartItem).filter(models.CartItem.user_id == current_user.id).all()
+def checkout_order(
+    data: OrderCheckout,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Place an order in a single transaction.
+
+    Stock is reserved with an atomic conditional UPDATE
+    (``stock - qty WHERE stock >= qty``) so two concurrent checkouts can
+    never oversell, and a failure anywhere rolls back the whole order.
+    """
+    cart_items = (
+        db.query(models.CartItem)
+        .filter(models.CartItem.user_id == current_user.id)
+        .all()
+    )
     if not cart_items:
         raise HTTPException(status_code=400, detail="Your cart is empty")
 
-    total = 0.0
+    subtotal = Decimal("0")
     for c in cart_items:
-        if c.perfume.stock < c.quantity:
-            raise HTTPException(status_code=400, detail=f"Not enough stock for {c.perfume.name}")
-        total += c.perfume.price * c.quantity
+        subtotal += c.perfume.price * c.quantity
 
+    coupon_code: Optional[str] = None
+    discount = Decimal("0")
+    if data.coupon_code:
+        coupon_code, discount = resolve_coupon(data.coupon_code, subtotal)
+    total = subtotal - discount
+
+    # 1) Reserve stock atomically (one UPDATE per line, checked by rowcount).
+    for c in cart_items:
+        reserved = (
+            db.query(models.Perfume)
+            .filter(
+                models.Perfume.id == c.perfume_id,
+                models.Perfume.stock >= c.quantity,
+            )
+            .update(
+                {"stock": models.Perfume.stock - c.quantity},
+                synchronize_session=False,
+            )
+        )
+        if reserved != 1:
+            db.rollback()
+            raise HTTPException(
+                status_code=400, detail=f"Not enough stock for {c.perfume.name}"
+            )
+
+    # 2) Create the order, its line items and clear the cart - one commit.
     new_order = models.Order(
         user_id=current_user.id,
         total_amount=total,
+        discount_amount=discount,
+        coupon_code=coupon_code,
         shipping_address=data.shipping_address,
-        status="Confirmed"
+        status="Confirmed",
     )
     db.add(new_order)
-    db.commit()
-    db.refresh(new_order)
+    db.flush()  # obtain order.id inside the same transaction
 
     for c in cart_items:
-        c.perfume.stock -= c.quantity
-        order_item = models.OrderItem(
-            order_id=new_order.id,
-            perfume_id=c.perfume_id,
-            quantity=c.quantity,
-            price_at_purchase=c.perfume.price
+        db.add(
+            models.OrderItem(
+                order_id=new_order.id,
+                perfume_id=c.perfume_id,
+                quantity=c.quantity,
+                price_at_purchase=c.perfume.price,
+            )
         )
-        db.add(order_item)
         db.delete(c)
 
     db.commit()
-    return {"message": "Order placed successfully", "order_id": new_order.id, "total_amount": total}
+    return {
+        "message": "Order placed successfully",
+        "order_id": new_order.id,
+        "subtotal": float(subtotal),
+        "discount": float(discount),
+        "coupon_code": coupon_code,
+        "total_amount": float(total),
+    }
+
 
 @app.get("/orders/my", tags=["Cart & Orders"])
-def get_my_orders(db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user)):
-    orders = db.query(models.Order).filter(models.Order.user_id == current_user.id).all()
+def get_my_orders(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    orders = (
+        db.query(models.Order)
+        .filter(models.Order.user_id == current_user.id)
+        .order_by(models.Order.created_at.desc())
+        .all()
+    )
     return [
         {
             "order_id": o.id,
-            "total_amount": o.total_amount,
+            "total_amount": float(o.total_amount),
+            "discount_amount": float(o.discount_amount or Decimal("0")),
+            "coupon_code": o.coupon_code,
             "status": o.status,
             "shipping_address": o.shipping_address,
-            "created_at": o.created_at
+            "created_at": o.created_at,
         }
         for o in orders
     ]
 
-# ================= 4. ADMIN PANEL =================
-@app.post("/admin/products", tags=["Admin Panel"])
-def add_perfume(data: PerfumeCreate, db: Session = Depends(get_db), admin: models.User = Depends(get_admin_user)):
-    if data.gender not in ["Men", "Women", "Unisex"]:
-        raise HTTPException(status_code=400, detail="Gender must be 'Men', 'Women', or 'Unisex'")
 
-    category = db.query(models.Category).filter(models.Category.name.ilike(data.category_name)).first()
+# ============================= 4. ADMIN PANEL =============================
+@app.post("/admin/products", tags=["Admin Panel"])
+def add_perfume(
+    data: PerfumeCreate,
+    db: Session = Depends(get_db),
+    admin: models.User = Depends(get_admin_user),
+):
+    if data.gender not in ["Men", "Women", "Unisex"]:
+        raise HTTPException(
+            status_code=400, detail="Gender must be 'Men', 'Women', or 'Unisex'"
+        )
+
+    # Category/brand upsert + product insert happen in ONE transaction.
+    category = (
+        db.query(models.Category)
+        .filter(models.Category.name.ilike(data.category_name))
+        .first()
+    )
     if not category:
         category = models.Category(name=data.category_name.strip().title())
         db.add(category)
-        db.commit()
-        db.refresh(category)
+        db.flush()
 
-    brand = db.query(models.Brand).filter(models.Brand.name.ilike(data.brand_name)).first()
+    brand = (
+        db.query(models.Brand).filter(models.Brand.name.ilike(data.brand_name)).first()
+    )
     if not brand:
         brand = models.Brand(name=data.brand_name.strip().title())
         db.add(brand)
-        db.commit()
-        db.refresh(brand)
+        db.flush()
 
     new_perfume = models.Perfume(
         name=data.name,
@@ -439,56 +725,119 @@ def add_perfume(data: PerfumeCreate, db: Session = Depends(get_db), admin: model
         image_url=data.image_url,
         stock=data.stock,
         category_id=category.id,
-        brand_id=brand.id
+        brand_id=brand.id,
     )
     db.add(new_perfume)
     db.commit()
     db.refresh(new_perfume)
-    return {"message": "Perfume added successfully", "id": new_perfume.id, "name": new_perfume.name}
+    return {
+        "message": "Perfume added successfully",
+        "id": new_perfume.id,
+        "name": new_perfume.name,
+    }
+
 
 @app.put("/admin/products/{perfume_id}", tags=["Admin Panel"])
-def update_perfume(perfume_id: int, data: PerfumeUpdate, db: Session = Depends(get_db), admin: models.User = Depends(get_admin_user)):
+def update_perfume(
+    perfume_id: int,
+    data: PerfumeUpdate,
+    db: Session = Depends(get_db),
+    admin: models.User = Depends(get_admin_user),
+):
     perfume = db.query(models.Perfume).filter(models.Perfume.id == perfume_id).first()
     if not perfume:
         raise HTTPException(status_code=404, detail="Perfume not found")
 
-    if data.name is not None: perfume.name = data.name
-    if data.price is not None: perfume.price = data.price
-    if data.stock is not None: perfume.stock = data.stock
-    if data.description is not None: perfume.description = data.description
-    if data.image_url is not None: perfume.image_url = data.image_url
+    if data.name is not None:
+        perfume.name = data.name
+    if data.price is not None:
+        perfume.price = data.price
+    if data.stock is not None:
+        perfume.stock = data.stock
+    if data.description is not None:
+        perfume.description = data.description
+    if data.image_url is not None:
+        perfume.image_url = data.image_url
 
     db.commit()
     return {"message": "Perfume updated successfully", "id": perfume.id}
 
+
 @app.delete("/admin/products/{perfume_id}", tags=["Admin Panel"])
-def delete_perfume(perfume_id: int, db: Session = Depends(get_db), admin: models.User = Depends(get_admin_user)):
+def delete_perfume(
+    perfume_id: int,
+    db: Session = Depends(get_db),
+    admin: models.User = Depends(get_admin_user),
+):
     perfume = db.query(models.Perfume).filter(models.Perfume.id == perfume_id).first()
     if not perfume:
         raise HTTPException(status_code=404, detail="Perfume not found")
+
+    # Order history must never lose its product reference.
+    referenced = (
+        db.query(models.OrderItem)
+        .filter(models.OrderItem.perfume_id == perfume_id)
+        .first()
+    )
+    if referenced:
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot delete: product is referenced by existing orders",
+        )
+
+    # Remove live cart references explicitly (works on old and new schemas).
+    db.query(models.CartItem).filter(
+        models.CartItem.perfume_id == perfume_id
+    ).delete(synchronize_session=False)
 
     db.delete(perfume)
     db.commit()
     return {"message": "Perfume deleted successfully"}
 
+
 @app.get("/admin/orders", tags=["Admin Panel"])
-def get_all_orders(db: Session = Depends(get_db), admin: models.User = Depends(get_admin_user)):
-    orders = db.query(models.Order).all()
+def get_all_orders(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=100),
+    db: Session = Depends(get_db),
+    admin: models.User = Depends(get_admin_user),
+):
+    orders = (
+        db.query(models.Order)
+        .order_by(models.Order.created_at.desc())
+        .offset(skip)
+        .limit(limit)
+        .all()
+    )
     return [
         {
             "order_id": o.id,
             "customer_name": o.user.full_name if o.user else None,
-            "total_amount": o.total_amount,
+            "total_amount": float(o.total_amount),
+            "discount_amount": float(o.discount_amount or Decimal("0")),
+            "coupon_code": o.coupon_code,
             "status": o.status,
             "shipping_address": o.shipping_address,
-            "created_at": o.created_at
+            "created_at": o.created_at,
         }
         for o in orders
     ]
 
+
 @app.get("/admin/customers", tags=["Admin Panel"])
-def all_customers(db: Session = Depends(get_db), admin: models.User = Depends(get_admin_user)):
-    customers = db.query(models.User).filter(models.User.role == "customer").all()
+def all_customers(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=100),
+    db: Session = Depends(get_db),
+    admin: models.User = Depends(get_admin_user),
+):
+    customers = (
+        db.query(models.User)
+        .filter(models.User.role == "customer")
+        .offset(skip)
+        .limit(limit)
+        .all()
+    )
     return [
         {
             "id": c.id,
@@ -496,45 +845,60 @@ def all_customers(db: Session = Depends(get_db), admin: models.User = Depends(ge
             "email": c.email,
             "phone": c.phone,
             "address": c.address,
-            "blocked": c.blocked
+            "blocked": c.blocked,
         }
         for c in customers
     ]
 
+
 @app.put("/admin/customers/{user_id}/block", tags=["Admin Panel"])
-def toggle_customer_block(user_id: int, db: Session = Depends(get_db), admin: models.User = Depends(get_admin_user)):
-    user = db.query(models.User).filter(models.User.id == user_id, models.User.role == "customer").first()
+def toggle_customer_block(
+    user_id: int,
+    db: Session = Depends(get_db),
+    admin: models.User = Depends(get_admin_user),
+):
+    user = (
+        db.query(models.User)
+        .filter(models.User.id == user_id, models.User.role == "customer")
+        .first()
+    )
     if not user:
         raise HTTPException(status_code=404, detail="Customer not found")
     user.blocked = not user.blocked
     db.commit()
     return {"message": "Customer block status updated", "blocked": user.blocked}
 
+
 @app.get("/admin/inquiries", tags=["Admin Panel"])
-def get_contact_inquiries(db: Session = Depends(get_db), admin: models.User = Depends(get_admin_user)):
-    return db.query(models.ContactMessage).order_by(models.ContactMessage.created_at.desc()).all()
+def get_contact_inquiries(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=100),
+    db: Session = Depends(get_db),
+    admin: models.User = Depends(get_admin_user),
+):
+    return (
+        db.query(models.ContactMessage)
+        .order_by(models.ContactMessage.created_at.desc())
+        .offset(skip)
+        .limit(limit)
+        .all()
+    )
 
-# ================= 5. GMAIL OTP VERIFICATION =================
-import otp_service
 
-class OTPRequest(BaseModel):
-    email: str
-
-class OTPVerify(BaseModel):
-    email: str
-    otp: str
-
+# ========================= 5. GMAIL OTP VERIFICATION =========================
 @app.post("/send-otp", tags=["Authentication"])
-def send_otp(data: OTPRequest):
+@limiter.limit("5/minute")
+def send_otp(request: Request, data: OTPRequest):
     success = otp_service.send_otp_email(data.email)
     if not success:
         raise HTTPException(status_code=500, detail="Failed to send OTP email.")
     return {"message": f"6-digit OTP sent to {data.email}"}
 
+
 @app.post("/verify-otp", tags=["Authentication"])
-def verify_otp(data: OTPVerify):
+@limiter.limit("10/minute")
+def verify_otp(request: Request, data: OTPVerify):
     is_valid = otp_service.verify_otp_code(data.email, data.otp)
     if not is_valid:
         raise HTTPException(status_code=400, detail="Invalid or expired OTP code")
     return {"message": "OTP verified successfully", "verified": True}
-

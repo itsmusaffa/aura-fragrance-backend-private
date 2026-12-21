@@ -1,43 +1,652 @@
-import urllib.request
-import json
+"""End-to-end API test suite.
 
-BASE_URL = "http://127.0.0.1:8000"
+Runs entirely in-process with FastAPI's TestClient - no running server is
+required:
 
-def test_server_health():
-    # FastAPI-এর বিল্ট-ইন Swagger docs চেক করে
-    try:
-        res = urllib.request.urlopen(f"{BASE_URL}/docs")
-        print(f"[PASS] Server is running (Status: {res.status})")
-    except Exception as e:
-        print(f"[FAIL] Server is not reachable: {e}")
+    pytest -q
 
-def test_admin_login():
-    # তোমার main.py-এর আসল login endpoint চেক করবে
-    endpoints = ["/api/auth/login", "/auth/login", "/api/login", "/login"]
-    data = json.dumps({
-        "email": "admin@aurafragrance.com",
-        "password": "AuraAdmin@2026"
-    }).encode("utf-8")
+The environment is configured BEFORE the application module is imported so
+tests never touch the development database or real credentials.
+"""
+import os
+import tempfile
+import time
 
-    for ep in endpoints:
-        url = f"{BASE_URL}{ep}"
-        req = urllib.request.Request(
-            url, data=data, headers={"Content-Type": "application/json"}, method="POST"
+_TEST_DB_DIR = tempfile.mkdtemp(prefix="aura_api_tests_")
+os.environ["DATABASE_URL"] = f"sqlite:///{_TEST_DB_DIR}/test.db"
+os.environ["ENVIRONMENT"] = "test"
+os.environ["ADMIN_EMAIL"] = "admin@test.local"
+os.environ["ADMIN_PASSWORD"] = "TestAdminPass123!"
+os.environ["RATE_LIMIT_ENABLED"] = "false"
+
+import pytest
+from fastapi.testclient import TestClient
+
+import main
+import models
+import otp_service
+from database import Base, engine
+
+
+# ============================== HELPERS ==============================
+def register_user(client, email, password="Password123!", name="Test User", **extra):
+    payload = {"full_name": name, "email": email, "password": password, **extra}
+    response = client.post("/register", json=payload)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def login(client, email, password):
+    # /login expects OAuth2 form encoding, not JSON.
+    response = client.post("/login", data={"username": email, "password": password})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def auth_header(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture()
+def client():
+    # Fresh database per test keeps the suite deterministic.
+    Base.metadata.drop_all(bind=engine)
+    Base.metadata.create_all(bind=engine)
+    otp_service.otp_store.clear()
+    if hasattr(main.limiter, "reset"):
+        main.limiter.reset()
+    with TestClient(main.app) as test_client:
+        yield test_client
+
+
+@pytest.fixture()
+def admin_token(client):
+    result = login(
+        client, os.environ["ADMIN_EMAIL"], os.environ["ADMIN_PASSWORD"]
+    )
+    assert result["role"] == "admin"
+    return result["access_token"]
+
+
+@pytest.fixture()
+def customer(client):
+    email = "customer@example.com"
+    register_user(client, email)
+    token = login(client, email, "Password123!")["access_token"]
+    return {"email": email, "token": token}
+
+
+@pytest.fixture()
+def otp_sender(monkeypatch):
+    """Replace real SMTP delivery with an in-memory fake."""
+    sent = {}
+
+    def fake_send(receiver_email: str) -> bool:
+        code = "123456"
+        sent[receiver_email.strip().lower()] = code
+        otp_service.otp_store[receiver_email.strip().lower()] = {
+            "code": code,
+            "expires_at": time.monotonic() + otp_service.OTP_TTL_SECONDS,
+            "attempts": 0,
+        }
+        return True
+
+    monkeypatch.setattr(otp_service, "send_otp_email", fake_send)
+    return sent
+
+
+def create_product(client, admin_token, **overrides):
+    payload = {
+        "name": "Noir Oud",
+        "brand_name": "Aura",
+        "category_name": "Unisex",
+        "gender": "Unisex",
+        "price": 100.0,
+        "size_ml": 100,
+        "description": "Smoky oud",
+        "image_url": "https://example.com/p.jpg",
+        "stock": 10,
+        **overrides,
+    }
+    response = client.post(
+        "/admin/products", json=payload, headers=auth_header(admin_token)
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+# ============================== DOCS ==============================
+def test_docs_available_outside_production(client):
+    assert client.get("/docs").status_code == 200
+
+
+# ============================== AUTH ==============================
+class TestAuth:
+    def test_register_and_login(self, client):
+        register_user(client, "user@example.com")
+        result = login(client, "user@example.com", "Password123!")
+        assert result["role"] == "customer"
+        assert result["access_token"]
+        assert result["full_name"] == "Test User"
+
+    def test_duplicate_registration_rejected(self, client):
+        register_user(client, "dup@example.com")
+        response = client.post(
+            "/register",
+            json={
+                "full_name": "Again",
+                "email": "dup@example.com",
+                "password": "Password123!",
+            },
         )
-        try:
-            res = urllib.request.urlopen(req)
-            print(f"[PASS] Admin login successful on {ep} (Status: {res.status})")
-            return
-        except urllib.error.HTTPError as e:
-            if e.code != 404:
-                print(f"[INFO] Found endpoint {ep}, got HTTP {e.code}")
-                return
-        except Exception as e:
-            print(f"[FAIL] Error connecting to {ep}: {e}")
-            return
-    print("[FAIL] Login endpoint not found in common paths. Check http://127.0.0.1:8000/docs")
+        assert response.status_code == 400
 
-if __name__ == "__main__":
-    print("Running Aura Fragrance World API Tests...")
-    test_server_health()
-    test_admin_login()
+    def test_register_cannot_self_assign_admin_role(self, client):
+        # Even if the client sends role=admin, the server forces "customer".
+        register_user(client, "sneaky@example.com", role="admin")
+        result = login(client, "sneaky@example.com", "Password123!")
+        assert result["role"] == "customer"
+        response = client.get(
+            "/admin/orders", headers=auth_header(result["access_token"])
+        )
+        assert response.status_code == 403
+
+    def test_login_wrong_password(self, client):
+        register_user(client, "user@example.com")
+        response = client.post(
+            "/login", data={"username": "user@example.com", "password": "WrongPass1!"}
+        )
+        assert response.status_code == 401
+
+    def test_short_password_rejected(self, client):
+        response = client.post(
+            "/register",
+            json={"full_name": "Short", "email": "short@example.com", "password": "abc"},
+        )
+        assert response.status_code == 422
+
+    def test_profile_requires_token(self, client):
+        assert client.get("/profile").status_code == 401
+
+    def test_profile_roundtrip(self, client, customer):
+        response = client.get("/profile", headers=auth_header(customer["token"]))
+        assert response.status_code == 200
+        assert response.json()["email"] == customer["email"]
+
+        response = client.put(
+            "/profile",
+            json={"full_name": "Renamed User"},
+            headers=auth_header(customer["token"]),
+        )
+        assert response.status_code == 200
+        assert response.json()["full_name"] == "Renamed User"
+
+    def test_admin_seeded_from_environment(self, client):
+        result = login(
+            client, os.environ["ADMIN_EMAIL"], os.environ["ADMIN_PASSWORD"]
+        )
+        assert result["role"] == "admin"
+
+    def test_legacy_hardcoded_admin_credentials_removed(self, client):
+        # The old repository default must no longer work anywhere.
+        response = client.post(
+            "/login",
+            data={
+                "username": "admin@aurafragrance.com",
+                "password": "AuraAdmin@2026",
+            },
+        )
+        assert response.status_code == 401
+
+
+# ============================== RBAC ==============================
+class TestRBAC:
+    def test_customer_cannot_access_admin_endpoints(self, client, customer):
+        headers = auth_header(customer["token"])
+        for path in ["/admin/orders", "/admin/customers", "/admin/inquiries"]:
+            assert client.get(path, headers=headers).status_code == 403
+
+    def test_customer_cannot_create_products(self, client, customer):
+        response = client.post(
+            "/admin/products",
+            json={
+                "name": "Hack",
+                "brand_name": "X",
+                "category_name": "Y",
+                "gender": "Men",
+                "price": 1.0,
+                "stock": 1,
+            },
+            headers=auth_header(customer["token"]),
+        )
+        assert response.status_code == 403
+
+    def test_admin_can_list_orders_and_customers(self, client, admin_token):
+        headers = auth_header(admin_token)
+        assert client.get("/admin/orders", headers=headers).status_code == 200
+        assert client.get("/admin/customers", headers=headers).status_code == 200
+
+
+# ============================== PRODUCTS ==============================
+class TestProducts:
+    def test_admin_create_public_list_and_detail(self, client, admin_token):
+        created = create_product(client, admin_token)
+        product_id = created["id"]
+
+        listing = client.get("/products").json()
+        assert len(listing) == 1
+        assert listing[0]["name"] == "Noir Oud"
+        assert listing[0]["price"] == 100.0
+
+        detail = client.get(f"/products/{product_id}")
+        assert detail.status_code == 200
+        assert detail.json()["brand"] == "Aura"
+        assert detail.json()["category"] == "Unisex"
+
+    def test_product_not_found(self, client):
+        assert client.get("/products/999999").status_code == 404
+
+    def test_gender_filter(self, client, admin_token):
+        create_product(client, admin_token, name="For Him", gender="Men")
+        create_product(client, admin_token, name="For Her", gender="Women")
+        men = client.get("/products/men").json()
+        assert [p["name"] for p in men] == ["For Him"]
+
+    def test_negative_price_rejected(self, client, admin_token):
+        response = client.post(
+            "/admin/products",
+            json={
+                "name": "Bad",
+                "brand_name": "X",
+                "category_name": "Y",
+                "gender": "Men",
+                "price": -5,
+                "stock": 1,
+            },
+            headers=auth_header(admin_token),
+        )
+        assert response.status_code == 422
+
+    def test_update_product(self, client, admin_token):
+        created = create_product(client, admin_token)
+        response = client.put(
+            f"/admin/products/{created['id']}",
+            json={"price": 120.0, "stock": 5},
+            headers=auth_header(admin_token),
+        )
+        assert response.status_code == 200
+        detail = client.get(f"/products/{created['id']}").json()
+        assert detail["price"] == 120.0
+        assert detail["stock"] == 5
+
+    def test_pagination_limit(self, client, admin_token):
+        for i in range(3):
+            create_product(client, admin_token, name=f"P{i}")
+        page = client.get("/products?limit=2").json()
+        assert len(page) == 2
+        page2 = client.get("/products?skip=2&limit=2").json()
+        assert len(page2) == 1
+
+    def test_delete_product_blocked_when_ordered(self, client, admin_token, customer):
+        created = create_product(client, admin_token)
+        client.post(
+            "/cart",
+            json={"perfume_id": created["id"], "quantity": 1},
+            headers=auth_header(customer["token"]),
+        )
+        response = client.post(
+            "/orders/checkout",
+            json={"shipping_address": "Banani, Dhaka"},
+            headers=auth_header(customer["token"]),
+        )
+        assert response.status_code == 200
+
+        response = client.delete(
+            f"/admin/products/{created['id']}", headers=auth_header(admin_token)
+        )
+        assert response.status_code == 409
+
+    def test_delete_unordered_product(self, client, admin_token):
+        created = create_product(client, admin_token)
+        response = client.delete(
+            f"/admin/products/{created['id']}", headers=auth_header(admin_token)
+        )
+        assert response.status_code == 200
+        assert client.get(f"/products/{created['id']}").status_code == 404
+
+
+# ============================== CART & CHECKOUT ==============================
+class TestCartCheckout:
+    def test_cart_add_view_remove(self, client, admin_token, customer):
+        created = create_product(client, admin_token)
+        headers = auth_header(customer["token"])
+
+        assert (
+            client.post(
+                "/cart", json={"perfume_id": created["id"], "quantity": 2},
+                headers=headers,
+            ).status_code
+            == 200
+        )
+        cart = client.get("/cart", headers=headers).json()
+        assert cart["items"][0]["quantity"] == 2
+        assert cart["total_price"] == 200.0
+
+        cart_item_id = cart["items"][0]["cart_item_id"]
+        assert (
+            client.delete(f"/cart/{cart_item_id}", headers=headers).status_code == 200
+        )
+        assert client.get("/cart", headers=headers).json()["items"] == []
+
+    def test_zero_quantity_rejected(self, client, admin_token, customer):
+        created = create_product(client, admin_token)
+        response = client.post(
+            "/cart",
+            json={"perfume_id": created["id"], "quantity": 0},
+            headers=auth_header(customer["token"]),
+        )
+        assert response.status_code == 422
+
+    def test_combined_quantity_cannot_exceed_stock(self, client, admin_token, customer):
+        created = create_product(client, admin_token, stock=5)
+        headers = auth_header(customer["token"])
+        assert (
+            client.post(
+                "/cart", json={"perfume_id": created["id"], "quantity": 4},
+                headers=headers,
+            ).status_code
+            == 200
+        )
+        # 4 already in cart + 4 requested > 5 in stock.
+        response = client.post(
+            "/cart", json={"perfume_id": created["id"], "quantity": 4},
+            headers=headers,
+        )
+        assert response.status_code == 400
+
+    def test_cannot_remove_other_users_cart_item(self, client, admin_token, customer):
+        created = create_product(client, admin_token)
+        headers = auth_header(customer["token"])
+        client.post(
+            "/cart", json={"perfume_id": created["id"], "quantity": 1},
+            headers=headers,
+        )
+        cart = client.get("/cart", headers=headers).json()
+        item_id = cart["items"][0]["cart_item_id"]
+
+        other_email = "other@example.com"
+        register_user(client, other_email)
+        other_token = login(client, other_email, "Password123!")["access_token"]
+        assert (
+            client.delete(
+                f"/cart/{item_id}", headers=auth_header(other_token)
+            ).status_code
+            == 404
+        )
+
+    def test_checkout_decrements_stock_and_clears_cart(
+        self, client, admin_token, customer
+    ):
+        created = create_product(client, admin_token, stock=10)
+        headers = auth_header(customer["token"])
+        client.post(
+            "/cart", json={"perfume_id": created["id"], "quantity": 3},
+            headers=headers,
+        )
+        response = client.post(
+            "/orders/checkout",
+            json={"shipping_address": "Dhanmondi, Dhaka"},
+            headers=headers,
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["total_amount"] == 300.0
+
+        assert client.get("/cart", headers=headers).json()["items"] == []
+        assert client.get(f"/products/{created['id']}").json()["stock"] == 7
+
+        orders = client.get("/orders/my", headers=headers).json()
+        assert len(orders) == 1
+        assert orders[0]["status"] == "Confirmed"
+
+    def test_checkout_empty_cart(self, client, customer):
+        response = client.post(
+            "/orders/checkout",
+            json={"shipping_address": "Banani, Dhaka"},
+            headers=auth_header(customer["token"]),
+        )
+        assert response.status_code == 400
+
+    def test_checkout_with_coupon_applies_server_side_discount(
+        self, client, admin_token, customer
+    ):
+        created = create_product(client, admin_token, stock=10)
+        headers = auth_header(customer["token"])
+        client.post(
+            "/cart", json={"perfume_id": created["id"], "quantity": 1},
+            headers=headers,
+        )
+        response = client.post(
+            "/orders/checkout",
+            json={"shipping_address": "Banani, Dhaka", "coupon_code": "AURA10"},
+            headers=headers,
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["discount"] == 10.0
+        assert body["total_amount"] == 90.0
+        assert body["coupon_code"] == "AURA10"
+
+        orders = client.get("/orders/my", headers=headers).json()
+        assert orders[0]["coupon_code"] == "AURA10"
+        assert orders[0]["discount_amount"] == 10.0
+
+    def test_checkout_invalid_coupon(self, client, admin_token, customer):
+        created = create_product(client, admin_token, stock=10)
+        headers = auth_header(customer["token"])
+        client.post(
+            "/cart", json={"perfume_id": created["id"], "quantity": 1},
+            headers=headers,
+        )
+        response = client.post(
+            "/orders/checkout",
+            json={"shipping_address": "Banani, Dhaka", "coupon_code": "NOPE99"},
+            headers=headers,
+        )
+        assert response.status_code == 400
+
+    def test_checkout_insufficient_stock(self, client, admin_token, customer):
+        created = create_product(client, admin_token, stock=1)
+        headers = auth_header(customer["token"])
+        client.post(
+            "/cart", json={"perfume_id": created["id"], "quantity": 1},
+            headers=headers,
+        )
+        # Simulate the product selling out between add-to-cart and checkout.
+        client.put(
+            f"/admin/products/{created['id']}",
+            json={"stock": 0},
+            headers=auth_header(admin_token),
+        )
+        response = client.post(
+            "/orders/checkout",
+            json={"shipping_address": "Banani, Dhaka"},
+            headers=headers,
+        )
+        assert response.status_code == 400
+        # No partial order may remain after a failed checkout.
+        assert client.get("/orders/my", headers=headers).json() == []
+
+
+# ============================== COUPONS ==============================
+class TestCoupons:
+    def test_validate_known_coupon(self, client):
+        response = client.post(
+            "/coupons/validate", json={"code": "luxury15", "subtotal": 200.0}
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["code"] == "LUXURY15"
+        assert body["discount"] == 30.0
+        assert body["final_total"] == 170.0
+
+    def test_validate_unknown_coupon(self, client):
+        response = client.post(
+            "/coupons/validate", json={"code": "FAKE", "subtotal": 100.0}
+        )
+        assert response.status_code == 400
+
+
+# ============================== OTP & RESET ==============================
+class TestOTPAndReset:
+    def test_send_and_verify_otp(self, client, otp_sender):
+        response = client.post("/send-otp", json={"email": "buyer@example.com"})
+        assert response.status_code == 200
+        assert "buyer@example.com" in otp_sender
+
+        response = client.post(
+            "/verify-otp", json={"email": "buyer@example.com", "otp": "123456"}
+        )
+        assert response.status_code == 200
+        assert response.json()["verified"] is True
+
+    def test_wrong_otp_rejected(self, client, otp_sender):
+        client.post("/send-otp", json={"email": "buyer@example.com"})
+        response = client.post(
+            "/verify-otp", json={"email": "buyer@example.com", "otp": "000000"}
+        )
+        assert response.status_code == 400
+
+    def test_otp_is_single_use(self, client, otp_sender):
+        client.post("/send-otp", json={"email": "buyer@example.com"})
+        first = client.post(
+            "/verify-otp", json={"email": "buyer@example.com", "otp": "123456"}
+        )
+        assert first.status_code == 200
+        second = client.post(
+            "/verify-otp", json={"email": "buyer@example.com", "otp": "123456"}
+        )
+        assert second.status_code == 400
+
+    def test_expired_otp_rejected(self, client, otp_sender):
+        client.post("/send-otp", json={"email": "buyer@example.com"})
+        # Force the entry past its TTL.
+        otp_service.otp_store["buyer@example.com"]["expires_at"] = (
+            time.monotonic() - 1
+        )
+        response = client.post(
+            "/verify-otp", json={"email": "buyer@example.com", "otp": "123456"}
+        )
+        assert response.status_code == 400
+
+    def test_too_many_attempts_burns_the_code(self, client, otp_sender):
+        client.post("/send-otp", json={"email": "buyer@example.com"})
+        for _ in range(otp_service.MAX_OTP_ATTEMPTS):
+            client.post(
+                "/verify-otp", json={"email": "buyer@example.com", "otp": "000000"}
+            )
+        # The code has been invalidated; even the correct one now fails.
+        response = client.post(
+            "/verify-otp", json={"email": "buyer@example.com", "otp": "123456"}
+        )
+        assert response.status_code == 400
+
+    def test_reset_password_requires_valid_otp(self, client, otp_sender):
+        register_user(client, "buyer@example.com")
+
+        # Missing OTP field -> validation error.
+        response = client.post(
+            "/reset-password",
+            json={"email": "buyer@example.com", "new_password": "NewPass123!"},
+        )
+        assert response.status_code == 422
+
+        # Wrong OTP -> rejected.
+        client.post("/send-otp", json={"email": "buyer@example.com"})
+        response = client.post(
+            "/reset-password",
+            json={
+                "email": "buyer@example.com",
+                "new_password": "NewPass123!",
+                "otp": "999999",
+            },
+        )
+        assert response.status_code == 400
+
+        # Correct OTP -> password changes and the OTP is consumed.
+        response = client.post(
+            "/reset-password",
+            json={
+                "email": "buyer@example.com",
+                "new_password": "NewPass123!",
+                "otp": "123456",
+            },
+        )
+        assert response.status_code == 200
+        login(client, "buyer@example.com", "NewPass123!")  # asserts 200
+
+    def test_reset_password_does_not_reveal_account_existence(
+        self, client, otp_sender
+    ):
+        # OTP valid but no such account: generic success, nothing changes.
+        client.post("/send-otp", json={"email": "ghost@example.com"})
+        response = client.post(
+            "/reset-password",
+            json={
+                "email": "ghost@example.com",
+                "new_password": "NewPass123!",
+                "otp": "123456",
+            },
+        )
+        assert response.status_code == 200
+        assert "exists" in response.json()["message"].lower()
+
+
+# ============================== CONTACT & BLOCKING ==============================
+class TestContactAndBlocking:
+    def test_contact_message_stored(self, client, admin_token):
+        response = client.post(
+            "/contact",
+            json={
+                "name": "Rahim",
+                "email": "rahim@example.com",
+                "subject": "Order question",
+                "message": "Where is my order?",
+            },
+        )
+        assert response.status_code == 200
+
+        inquiries = client.get(
+            "/admin/inquiries", headers=auth_header(admin_token)
+        ).json()
+        assert len(inquiries) == 1
+        assert inquiries[0]["email"] == "rahim@example.com"
+
+    def test_blocked_user_cannot_login(self, client, admin_token, customer):
+        users = client.get(
+            "/admin/customers", headers=auth_header(admin_token)
+        ).json()
+        user_id = users[0]["id"]
+        response = client.put(
+            f"/admin/customers/{user_id}/block", headers=auth_header(admin_token)
+        )
+        assert response.status_code == 200
+        assert response.json()["blocked"] is True
+
+        response = client.post(
+            "/login", data={"username": customer["email"], "password": "Password123!"}
+        )
+        assert response.status_code == 403
+
+    def test_existing_token_rejected_after_block(self, client, admin_token, customer):
+        users = client.get(
+            "/admin/customers", headers=auth_header(admin_token)
+        ).json()
+        client.put(
+            f"/admin/customers/{users[0]['id']}/block",
+            headers=auth_header(admin_token),
+        )
+        response = client.get(
+            "/profile", headers=auth_header(customer["token"])
+        )
+        assert response.status_code == 403
