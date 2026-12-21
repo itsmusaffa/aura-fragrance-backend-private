@@ -15,6 +15,8 @@ Developed by Musaffa (ID: 24103069)
 - Checkout in a single DB transaction with atomic stock reservation
 - Order lifecycle: customer cancellation (pending only) plus admin status
   updates with correct stock bookkeeping
+- Order detail with line items (customer + admin views) and logged-in
+  password change
 - Server-side coupon validation (`AURA10`, `LUXURY15`, `WELCOME20`)
 - Admin panel: products, orders, customers, contact inquiries
 - Gmail OTP delivery with TTL, attempt limits and rate limiting
@@ -99,6 +101,15 @@ OTP/password reset, contact and account blocking.
   `Pending`**; `Confirmed` / `Shipped` / `Delivered` orders return `400`
   ("Order cannot be cancelled once confirmed"). A successful cancel restores
   the ordered stock atomically.
+- `GET /orders/{order_id}` returns one order **with its line items**
+  (product name, image, quantity, `price_at_purchase`, `line_total`).
+  Own orders only; another customer's order returns `404`.
+  `GET /admin/orders/{order_id}` returns the same plus `customer`
+  contact details (id, name, email, phone) - admin only.
+- `PUT /change-password` (authenticated) changes the signed-in user's
+  password after verifying `current_password`; body is
+  `{current_password, new_password}` (min 8 chars, must differ from the
+  current one), rate-limited to 5/min.
 - OTP codes are **single-use**: `POST /verify-otp` consumes the code. For a
   password reset, pass the code **directly** to `POST /reset-password` and
   do not call `/verify-otp` first with the same code.
