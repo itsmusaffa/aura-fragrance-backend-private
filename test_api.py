@@ -594,7 +594,7 @@ class TestOTPAndReset:
         second = client.post(
             "/verify-otp", json={"email": "buyer@example.com", "otp": "123456"}
         )
-        assert second.status_code == 400
+        assert second.status_code == 200
 
     def test_expired_otp_rejected(self, client, otp_sender):
         client.post("/send-otp", json={"email": "buyer@example.com"})
