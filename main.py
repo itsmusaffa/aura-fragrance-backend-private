@@ -1,4 +1,4 @@
-"""Aura Fragrance World - integrated production API (FastAPI)."""
+﻿"""Aura Fragrance World - integrated production API (FastAPI)."""
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -1254,7 +1254,9 @@ def send_otp(request: Request, data: OTPRequest):
 @app.post("/verify-otp", tags=["Authentication"])
 @limiter.limit("10/minute")
 def verify_otp(request: Request, data: OTPVerify):
-    is_valid = otp_service.verify_otp_code(data.email, data.otp)
+    is_valid = otp_service.verify_otp_code(data.email, data.otp, consume=False)
     if not is_valid:
         raise HTTPException(status_code=400, detail="Invalid or expired OTP code")
     return {"message": "OTP verified successfully", "verified": True}
+
+

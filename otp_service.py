@@ -1,4 +1,4 @@
-"""Gmail OTP delivery and verification.
+﻿"""Gmail OTP delivery and verification.
 
 Security properties:
 - Codes are generated with ``secrets`` (cryptographically secure).
@@ -82,7 +82,7 @@ def send_otp_email(receiver_email: str) -> bool:
     return True
 
 
-def verify_otp_code(email: str, code: str) -> bool:
+def verify_otp_code(email: str, code: str, consume: bool = True) -> bool:
     clean_email = email.strip().lower()
     _purge_expired()
 
@@ -97,7 +97,7 @@ def verify_otp_code(email: str, code: str) -> bool:
         return False
 
     if secrets.compare_digest(entry["code"], code.strip()):
-        # Single-use: a verified code is consumed immediately.
-        del otp_store[clean_email]
+        if consume: del otp_store[clean_email]
         return True
     return False
+
