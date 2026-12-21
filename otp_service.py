@@ -23,6 +23,7 @@ logger = logging.getLogger("aura.otp")
 
 # [1] OTP RULES: Code er meyad 300 sec (5 min) ar maximum 5 bar bhul try kora jabe. Sir bolle ei 2ta number change korbe
 OTP_TTL_SECONDS = 300
+# [5] EMAIL COOLDOWN: Ekta email e 60 sec er age abar OTP pathano jabe na
 OTP_COOLDOWN_SECONDS = 60  # 5 minutes
 MAX_OTP_ATTEMPTS = 5
 
