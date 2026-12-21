@@ -14,7 +14,9 @@ from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import ObjectDeletedError
 
 import auth
 import models
@@ -286,7 +288,13 @@ def register(request: Request, user: UserRegister, db: Session = Depends(get_db)
         role="customer",  # never trust the client for privilege decisions
     )
     db.add(new_user)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # A concurrent request registered the same email between our
+        # pre-check and the INSERT (unique constraint) -> same 400, not 500.
+        db.rollback()
+        raise HTTPException(status_code=400, detail="Email is already registered.")
     db.refresh(new_user)
     return {
         "id": new_user.id,
@@ -411,7 +419,9 @@ def get_products(
     if gender:
         query = query.filter(models.Perfume.gender.ilike(gender))
 
-    perfumes = query.offset(skip).limit(limit).all()
+    # Deterministic order: offset/limit pagination is undefined without
+    # ORDER BY - rows could repeat or vanish between pages.
+    perfumes = query.order_by(models.Perfume.id).offset(skip).limit(limit).all()
     return [
         {
             "id": p.id,
@@ -526,7 +536,12 @@ def add_to_cart(
 
     # Stock must cover the *combined* quantity. Checked inside the same
     # transaction, so a failure rolls the cart change back as well.
-    db.refresh(perfume)  # re-read stock written by any concurrent checkout
+    try:
+        db.refresh(perfume)  # re-read stock written by any concurrent checkout
+    except ObjectDeletedError:
+        # An admin deleted the product while this request was in flight.
+        db.rollback()
+        raise HTTPException(status_code=404, detail="Perfume not found")
     if perfume.stock < requested:
         db.rollback()
         raise HTTPException(status_code=400, detail="Insufficient stock available")
@@ -619,6 +634,12 @@ def checkout_order(
 
     subtotal = Decimal("0")
     for c in cart_items:
+        if c.perfume is None:
+            # Legacy databases may hold orphan cart rows (product deleted
+            # while foreign keys were off) - fail cleanly instead of a 500.
+            raise HTTPException(
+                status_code=400, detail="A cart item is no longer available"
+            )
         subtotal += c.perfume.price * c.quantity
 
     coupon_code: Optional[str] = None
@@ -627,7 +648,26 @@ def checkout_order(
         coupon_code, discount = resolve_coupon(data.coupon_code, subtotal)
     total = subtotal - discount
 
-    # 1) Reserve stock atomically (one UPDATE per line, checked by rowcount).
+    # 1) Claim the cart rows we just read. A duplicate submit (double click
+    #    or a second tab) finds its rows already gone and aborts here,
+    #    before any stock is touched - so one cart can never become two
+    #    orders with double stock deduction.
+    claimed = (
+        db.query(models.CartItem)
+        .filter(
+            models.CartItem.user_id == current_user.id,
+            models.CartItem.id.in_([c.id for c in cart_items]),
+        )
+        .delete(synchronize_session=False)
+    )
+    if claimed != len(cart_items):
+        db.rollback()
+        raise HTTPException(
+            status_code=400,
+            detail="Your cart changed while checking out, please review and try again",
+        )
+
+    # 2) Reserve stock atomically (one UPDATE per line, checked by rowcount).
     for c in cart_items:
         reserved = (
             db.query(models.Perfume)
@@ -646,7 +686,8 @@ def checkout_order(
                 status_code=400, detail=f"Not enough stock for {c.perfume.name}"
             )
 
-    # 2) Create the order, its line items and clear the cart - one commit.
+    # 3) Create the order and its line items - one commit. The cart rows
+    #    were already claimed in step 1 (same transaction).
     new_order = models.Order(
         user_id=current_user.id,
         total_amount=total,
@@ -669,7 +710,6 @@ def checkout_order(
                 price_at_purchase=c.perfume.price,
             )
         )
-        db.delete(c)
 
     db.commit()
     return {
@@ -690,7 +730,7 @@ def get_my_orders(
     orders = (
         db.query(models.Order)
         .filter(models.Order.user_id == current_user.id)
-        .order_by(models.Order.created_at.desc())
+        .order_by(models.Order.created_at.desc(), models.Order.id.desc())
         .all()
     )
     return [
@@ -747,6 +787,9 @@ def cancel_order(
     )
     if claimed != 1:
         db.rollback()
+        db.refresh(order)
+        if order.status.lower() == "cancelled":
+            raise HTTPException(status_code=400, detail="Order is already cancelled")
         raise HTTPException(
             status_code=400,
             detail="Order cannot be cancelled once confirmed",
@@ -811,7 +854,16 @@ def add_perfume(
         brand_id=brand.id,
     )
     db.add(new_perfume)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Two admins submitted the same new category/brand at once
+        # (unique constraint) -> roll everything back and ask to retry.
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Category or brand was created concurrently, please retry",
+        )
     db.refresh(new_perfume)
     return {
         "message": "Perfume added successfully",
@@ -874,7 +926,16 @@ def delete_perfume(
     ).delete(synchronize_session=False)
 
     db.delete(perfume)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # An order for this product slipped in between the pre-check above
+        # and this DELETE (FK RESTRICT) -> 409, not a 500.
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot delete: product is referenced by existing orders",
+        )
     return {"message": "Perfume deleted successfully"}
 
 
@@ -887,7 +948,7 @@ def get_all_orders(
 ):
     orders = (
         db.query(models.Order)
-        .order_by(models.Order.created_at.desc())
+        .order_by(models.Order.created_at.desc(), models.Order.id.desc())
         .offset(skip)
         .limit(limit)
         .all()
@@ -952,24 +1013,33 @@ def update_order_status(
             "status": order.status,
         }
 
-    if new_status == "Cancelled":
-        # Atomic claim: only one request can move a NON-cancelled order to
-        # Cancelled, so the stock restore below can never run twice.
-        claimed = (
-            db.query(models.Order)
-            .filter(
-                models.Order.id == order.id,
-                func.lower(models.Order.status) != "cancelled",
-            )
-            .update({"status": "Cancelled"}, synchronize_session=False)
+    old_status = order.status
+
+    # Atomic claim for EVERY transition: the row must still be in the exact
+    # status we read. This gives two guarantees at once:
+    #   - the stock bookkeeping below runs exactly once (no double restore
+    #     and no double re-reserve under duplicate/concurrent requests)
+    #   - this request can never overwrite a concurrent change (e.g. an
+    #     admin confirm racing the customer's own cancel)
+    claimed = (
+        db.query(models.Order)
+        .filter(
+            models.Order.id == order.id,
+            models.Order.status == old_status,
         )
-        if claimed != 1:
-            db.rollback()
-            return {
-                "message": "Order is already Cancelled",
-                "order_id": order.id,
-                "status": "Cancelled",
-            }
+        .update({"status": new_status}, synchronize_session=False)
+    )
+    if claimed != 1:
+        db.rollback()
+        db.refresh(order)
+        return {
+            "message": "Order status changed by another request",
+            "order_id": order.id,
+            "status": order.status,
+        }
+
+    if new_status == "Cancelled":
+        # Stock was reserved at checkout -> give it back, same transaction.
         for item in order.items:
             db.query(models.Perfume).filter(
                 models.Perfume.id == item.perfume_id
@@ -977,32 +1047,11 @@ def update_order_status(
                 {"stock": models.Perfume.stock + item.quantity},
                 synchronize_session=False,
             )
-    elif order.status.lower() == "cancelled":
+    elif old_status.lower() == "cancelled":
         # Reinstating a cancelled order must re-reserve its stock,
-        # otherwise the shop could sell items it no longer has.
-        #
-        # Atomic claim first: only one request can move a Cancelled order
-        # back to an active status, so stock can never be re-reserved twice
-        # when two requests race (double-click / duplicate submit).
-        claimed = (
-            db.query(models.Order)
-            .filter(
-                models.Order.id == order.id,
-                func.lower(models.Order.status) == "cancelled",
-            )
-            .update({"status": new_status}, synchronize_session=False)
-        )
-        if claimed != 1:
-            db.rollback()
-            db.refresh(order)
-            return {
-                "message": "Order status already changed",
-                "order_id": order.id,
-                "status": order.status,
-            }
-
-        # Re-reserve stock in the SAME transaction as the claim: a failure
-        # rolls the claim back too, so status and stock never diverge.
+        # otherwise the shop could sell items it no longer has. Runs in the
+        # SAME transaction as the claim: a failure rolls the claim back too,
+        # so status and stock never diverge.
         for item in order.items:
             reserved = (
                 db.query(models.Perfume)
@@ -1024,9 +1073,8 @@ def update_order_status(
                         f"({item.perfume.name})"
                     ),
                 )
-    else:
-        # Plain transition (e.g. Pending -> Confirmed): no stock movement.
-        order.status = new_status
+    # Plain transitions (Pending -> Confirmed, Shipped -> Delivered, ...)
+    # move the status only; checkout already reserved the stock.
 
     db.commit()
     return {
@@ -1046,6 +1094,7 @@ def all_customers(
     customers = (
         db.query(models.User)
         .filter(models.User.role == "customer")
+        .order_by(models.User.id)
         .offset(skip)
         .limit(limit)
         .all()
@@ -1090,7 +1139,10 @@ def get_contact_inquiries(
 ):
     return (
         db.query(models.ContactMessage)
-        .order_by(models.ContactMessage.created_at.desc())
+        .order_by(
+            models.ContactMessage.created_at.desc(),
+            models.ContactMessage.id.desc(),
+        )
         .offset(skip)
         .limit(limit)
         .all()

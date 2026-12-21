@@ -99,6 +99,9 @@ OTP/password reset, contact and account blocking.
   `Pending`**; `Confirmed` / `Shipped` / `Delivered` orders return `400`
   ("Order cannot be cancelled once confirmed"). A successful cancel restores
   the ordered stock atomically.
+- OTP codes are **single-use**: `POST /verify-otp` consumes the code. For a
+  password reset, pass the code **directly** to `POST /reset-password` and
+  do not call `/verify-otp` first with the same code.
 - `GET /products`, `/admin/orders`, `/admin/customers`, `/admin/inquiries`
   accept `skip` and `limit` (max 100, default 100).
 - Login uses OAuth2 form encoding (`application/x-www-form-urlencoded`
