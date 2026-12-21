@@ -21,7 +21,7 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-# [TABLE 1] USERS: Customer ar Admin der sob info (name, email, hashed_password, role, is_blocked) ekhane thake
+# Configuration & security section
 class User(Base):
     __tablename__ = "users"
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
@@ -42,7 +42,7 @@ class User(Base):
     orders: Mapped[List["Order"]] = relationship(back_populates="user")
 
 
-# [TABLE 3] CATEGORIES: Perfume er dhoron (Floral, Oriental, Attar) ekhane thake
+# Configuration & security section
 class Category(Base):
     __tablename__ = "categories"
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
@@ -50,7 +50,7 @@ class Category(Base):
     perfumes: Mapped[List["Perfume"]] = relationship(back_populates="category")
 
 
-# [TABLE 2] BRANDS: Perfume er brand name (Lattafa, Armaf etc.) alada table e rakha hoyeche
+# Configuration & security section
 class Brand(Base):
     __tablename__ = "brands"
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
@@ -58,7 +58,7 @@ class Brand(Base):
     perfumes: Mapped[List["Perfume"]] = relationship(back_populates="brand")
 
 
-# [TABLE 4] PERFUMES: Sob perfume er dam (Numeric), stock, gender (Men/Women), ar image_url ekhane thake
+# Configuration & security section
 class Perfume(Base):
     __tablename__ = "perfumes"
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
@@ -81,7 +81,7 @@ class Perfume(Base):
     brand: Mapped["Brand"] = relationship(back_populates="perfumes")
 
 
-# [TABLE 5] CART ITEMS: Kon user kon perfume koyta cart e rakhse ta ekhane thake (CASCADE delete)
+# Configuration & security section
 class CartItem(Base):
     __tablename__ = "cart_items"
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
@@ -95,7 +95,7 @@ class CartItem(Base):
     perfume: Mapped["Perfume"] = relationship()
 
 
-# [TABLE 6] ORDERS: Order er main receipt (total_amount, status, shipping_address, coupon_code) ekhane thake
+# Configuration & security section
 class Order(Base):
     __tablename__ = "orders"
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
@@ -117,7 +117,7 @@ class Order(Base):
     )
 
 
-# [TABLE 7] ORDER ITEMS: Ekta order er bhetore kon perfume koyta kena hoyeche tar details (RESTRICT delete)
+# Configuration & security section
 class OrderItem(Base):
     __tablename__ = "order_items"
     id: Mapped[int] = mapped_column(primary_key=True, index=True)

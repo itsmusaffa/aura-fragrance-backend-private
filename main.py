@@ -86,17 +86,17 @@ async def lifespan(_app: FastAPI):
 is_prod = os.getenv("ENVIRONMENT") == "production"
 import time
 
-# [12] ACCOUNT LOCKOUT (BRUTE-FORCE GUARD): Ekta account e 5 bar bhul password dile 15 min lock hoye jabe
+# Per-account brute-force protection: lock account for 15 minutes after 5 failed login attempts
 _LOGIN_FAILURES: dict[str, list] = {}
 MAX_LOGIN_ATTEMPTS = 5
 LOCKOUT_SECONDS = 900
 
 
-# [14] ADMIN AUDIT LOGGING: Admin kono product delete, order update ba user block korle tar record rakhe
+# Structured security audit logger for administrative mutations and honeypot triggers
 audit_logger = logging.getLogger("aura.audit")
 
 
-# [15] HONEYPOT TRAP & IP AUTO-BAN: Hacker /wp-admin ba /phpmyadmin e hit korle IP block hoye jay
+# Honeypot trap for common scanner/probe paths with proxy-aware IP banning (24h TTL)
 _BANNED_IPS: dict[str, float] = {}
 _HONEYPOT_PREFIXES = ("/wp-admin", "/wp-login.php", "/phpmyadmin", "/admin.php", "/.env")
 
@@ -302,7 +302,7 @@ class OTPVerify(BaseModel):
 
 
 # ============================= AUTH & RBAC =============================
-# [2] AUTH GUARD: Header theke Bearer token niye check kore user logged-in kina ar blocked kina
+# Authenticate current user from Bearer JWT and reject blocked accounts
 def get_current_user(
     token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)
 ):
@@ -340,8 +340,8 @@ def get_admin_user(current_user: models.User = Depends(get_current_user)):
 
 
 # ============ 1. AUTHENTICATION, PROFILE & PASSWORD RESET ============
-# [4] REGISTER API: Notun customer account khole ar password bcrypt diye hash kore save kore
-# [13] LOGOUT & REVOKE TOKEN API: Logout korle current token blocklist e dhuke jay, ar keu use korte parbe na
+# Register a new customer account with strong password validation and bcrypt hashing
+# Revoke the active JWT token immediately upon user logout
 @app.post("/logout")
 def logout(
     token: str = Depends(oauth2_scheme),
@@ -381,7 +381,7 @@ def register(request: Request, user: UserRegister, db: Session = Depends(get_db)
     }
 
 
-# [5] LOGIN API: Email ar password check kore ES256 JWT token return kore (Rate limit: 10/min)
+# Authenticate user credentials with IP rate limiting and per-account lockout enforcement
 @app.post("/login", tags=["Authentication"])
 @limiter.limit("5/minute")
 def login(
@@ -407,6 +407,7 @@ def login(
             detail="Your account has been suspended by the store administrator.",
         )
     token = auth.create_access_token(data={"sub": user.email, "role": user.role})
+    _LOGIN_FAILURES.pop(email, None)
     return {
         "access_token": token,
         "token_type": "bearer",
@@ -415,7 +416,7 @@ def login(
     }
 
 
-# [7] FORGOT PASSWORD - STEP 3: OTP verify kore notun password hash kore DB te save kore
+# Verify OTP, update password hash, and invalidate all previously issued user tokens
 @app.post("/reset-password", tags=["Authentication"])
 @limiter.limit("10/minute")
 def reset_password(
@@ -517,9 +518,10 @@ def get_all_brands(db: Session = Depends(get_db)):
     return db.query(models.Brand).all()
 
 
-# [8] GET PRODUCTS & SMART SEARCH: Sob perfume dekhay; woMAn/woman/Women jevabei search koruk result dey
+# List products with multi-field case-insensitive search (?q=) and category, brand, and gender filters
 @app.get("/products", tags=["Public Store"])
 def get_products(
+    q: Optional[str] = None,
     category: Optional[str] = None,
     brand: Optional[str] = None,
     gender: Optional[str] = None,
@@ -528,6 +530,20 @@ def get_products(
     db: Session = Depends(get_db),
 ):
     query = db.query(models.Perfume)
+    if q and q.strip():
+        term = f"%{q.strip()}%"
+        query = (
+            query.outerjoin(models.Brand)
+            .outerjoin(models.Category)
+            .filter(
+                models.Perfume.name.ilike(term)
+                | models.Perfume.description.ilike(term)
+                | models.Perfume.gender.ilike(term)
+                | models.Brand.name.ilike(term)
+                | models.Category.name.ilike(term)
+            )
+            .distinct()
+        )
     if category:
         query = query.join(models.Category).filter(models.Category.name.ilike(category))
     if brand:
@@ -728,7 +744,7 @@ def validate_coupon(request: Request, data: CouponValidate):
     }
 
 
-# [10] CHECKOUT & ORDER LOGIC: Admin hole block (403) kore, coupon discount kate, atomic stock komay ar order save kore
+# Process customer checkout with coupon discount calculation and atomic inventory deduction
 @app.post("/orders/checkout", tags=["Cart & Orders"])
 def checkout_order(
     data: OrderCheckout,
@@ -912,7 +928,7 @@ def get_order_detail(
     return _order_detail(order)
 
 
-# [11] CANCEL ORDER & RESTORE STOCK: Order Pending thakle cancel kore perfume er stock abar ferot dey
+# Cancel a pending order and restore reserved item quantities back to inventory
 @app.put("/orders/{order_id}/cancel", tags=["Cart & Orders"])
 def cancel_order(
     order_id: int,
@@ -978,7 +994,7 @@ def cancel_order(
 
 
 # ============================= 4. ADMIN PANEL =============================
-# [9] ADMIN ADD PERFUME: Shudhu Admin notun perfume, brand ar category DB te jog korte pare
+# Create a new perfume product in the catalog (Admin only)
 @app.post("/admin/products", tags=["Admin Panel"])
 def add_perfume(
     data: PerfumeCreate,
@@ -1337,11 +1353,14 @@ def get_contact_inquiries(
 
 
 # ========================= 5. GMAIL OTP VERIFICATION =========================
-# [6] FORGOT PASSWORD - STEP 1: User er Gmail e 6-digit OTP pathay (Rate limit: 5/min)
+# Initiate password reset by sending a time-limited OTP with per-email cooldown
 @app.post("/send-otp", tags=["Authentication"])
 @limiter.limit("5/minute")
 def send_otp(request: Request, data: OTPRequest):
-    success = otp_service.send_otp_email(data.email)
+    try:
+        success = otp_service.send_otp_email(data.email)
+    except ValueError as exc:
+        raise HTTPException(status_code=429, detail=str(exc))
     if not success:
         raise HTTPException(status_code=500, detail="Failed to send OTP email.")
     return {"message": f"6-digit OTP sent to {data.email}"}
