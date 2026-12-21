@@ -1,4 +1,3 @@
-import time
 """Aura Fragrance World - integrated production API (FastAPI)."""
 import logging
 import os
@@ -11,7 +10,7 @@ from fastapi.responses import JSONResponse
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
-from pydantic import BaseModel, Field
+from pydantic import field_validator, BaseModel, Field
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
@@ -94,13 +93,12 @@ LOCKOUT_SECONDS = 900
 
 
 # [14] ADMIN AUDIT LOGGING: Admin kono product delete, order update ba user block korle tar record rakhe
-import logging
 audit_logger = logging.getLogger("aura.audit")
 
 
 # [15] HONEYPOT TRAP & IP AUTO-BAN: Hacker /wp-admin ba /phpmyadmin e hit korle IP block hoye jay
-_BANNED_IPS: set[str] = set()
-_HONEYPOT_PATHS = {"/wp-admin", "/wp-login.php", "/phpmyadmin", "/admin.php", "/.env"}
+_BANNED_IPS: dict[str, float] = {}
+_HONEYPOT_PREFIXES = ("/wp-admin", "/wp-login.php", "/phpmyadmin", "/admin.php", "/.env")
 
 app = FastAPI(
     title="Aura Fragrance World - Integrated Production API",
@@ -171,13 +169,16 @@ async def admin_audit_middleware(request: Request, call_next):
 
 @app.middleware("http")
 async def honeypot_security_middleware(request: Request, call_next):
-    client_ip = request.client.host if request.client else "unknown"
-    if client_ip in _BANNED_IPS:
-        return JSONResponse(status_code=403, content={"detail": "Access denied: IP banned by security policy"})
-    if request.url.path.lower() in _HONEYPOT_PATHS:
+    client_ip = client_address(request)
+    now_ts = time.time()
+    if _BANNED_IPS.get(client_ip, 0.0) > now_ts:
+        return JSONResponse(status_code=403, content={"detail": "Access denied: IP temporarily banned"})
+    _BANNED_IPS.pop(client_ip, None)
+    req_path = request.url.path.lower()
+    if any(req_path == pr or req_path.startswith(pr + "/") for pr in _HONEYPOT_PREFIXES):
         audit_logger.warning("HONEYPOT_TRIGGERED | ip=%s path=%s", client_ip, request.url.path)
-        if client_ip not in ("127.0.0.1", "localhost", "testclient"):
-            _BANNED_IPS.add(client_ip)
+        if client_ip not in ("127.0.0.1", "::1", "localhost", "testclient"):
+            _BANNED_IPS[client_ip] = now_ts + 86400
         return JSONResponse(status_code=403, content={"detail": "Unauthorized probe detected and logged"})
     return await call_next(request)
 
@@ -218,6 +219,12 @@ class UserRegister(BaseModel):
     full_name: str = Field(min_length=1, max_length=100)
     email: str = Field(min_length=5, max_length=100)
     password: str = Field(min_length=8, max_length=128)
+    @field_validator("password")
+    @classmethod
+    def _reject_breached_password(cls, v: str) -> str:
+        if auth.is_breached_password(v):
+            raise ValueError("Password is too common and found in breach lists")
+        return v
     phone: Optional[str] = Field(default=None, max_length=20)
     address: Optional[str] = Field(default=None, max_length=500)
 
@@ -334,6 +341,15 @@ def get_admin_user(current_user: models.User = Depends(get_current_user)):
 
 # ============ 1. AUTHENTICATION, PROFILE & PASSWORD RESET ============
 # [4] REGISTER API: Notun customer account khole ar password bcrypt diye hash kore save kore
+# [13] LOGOUT & REVOKE TOKEN API: Logout korle current token blocklist e dhuke jay, ar keu use korte parbe na
+@app.post("/logout")
+def logout(
+    token: str = Depends(oauth2_scheme),
+    _current_user: models.User = Depends(get_current_user),
+):
+    auth.revoke_token(token)
+    return {"message": "Successfully logged out and token revoked"}
+
 @app.post("/register", tags=["Authentication"])
 @limiter.limit("10/minute")
 def register(request: Request, user: UserRegister, db: Session = Depends(get_db)):
@@ -374,8 +390,16 @@ def login(
     db: Session = Depends(get_db),
 ):
     email = form_data.username.strip().lower()
+    now_ts = time.time()
+    fail_rec = _LOGIN_FAILURES.get(email)
+    if fail_rec and fail_rec[1] > now_ts:
+        mins = int((fail_rec[1] - now_ts) // 60) + 1
+        raise HTTPException(status_code=429, detail=f"Account temporarily locked. Try again in {mins} minute(s).")
     user = db.query(models.User).filter(models.User.email == email).first()
     if user is None or not auth.verify_password(form_data.password, user.hashed_password):
+        cnt, _ = _LOGIN_FAILURES.get(email, [0, 0.0])
+        cnt += 1
+        _LOGIN_FAILURES[email] = [cnt, (time.time() + LOCKOUT_SECONDS) if cnt >= MAX_LOGIN_ATTEMPTS else 0.0]
         raise HTTPException(status_code=401, detail="Invalid email or password.")
     if user.blocked:
         raise HTTPException(
@@ -412,6 +436,8 @@ def reset_password(
         return {
             "message": "If an account with this email exists, it has been reset."
         }
+    if auth.is_breached_password(data.new_password):
+        raise HTTPException(status_code=422, detail="Password is too common and found in breach lists")
     user.hashed_password = auth.get_password_hash(data.new_password)
     auth.invalidate_user_tokens(user.email)
     _LOGIN_FAILURES.pop(user.email.lower(), None)
@@ -435,7 +461,10 @@ def change_password(
             status_code=400,
             detail="New password must be different from the current password",
         )
+    if auth.is_breached_password(data.new_password):
+        raise HTTPException(status_code=422, detail="Password is too common and found in breach lists")
     current_user.hashed_password = auth.get_password_hash(data.new_password)
+    auth.invalidate_user_tokens(current_user.email)
     db.commit()
     return {"message": "Password changed successfully."}
 

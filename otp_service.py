@@ -1,4 +1,4 @@
-﻿"""Gmail OTP delivery and verification.
+"""Gmail OTP delivery and verification.
 
 Security properties:
 - Codes are generated with ``secrets`` (cryptographically secure).
@@ -23,7 +23,7 @@ logger = logging.getLogger("aura.otp")
 
 # [1] OTP RULES: Code er meyad 300 sec (5 min) ar maximum 5 bar bhul try kora jabe. Sir bolle ei 2ta number change korbe
 OTP_TTL_SECONDS = 300
-OTP_COOLDOWN_SECONDS = 60  # [5] EMAIL COOLDOWN: Ekta email e 60 sec er age abar OTP pathano jabe na  # 5 minutes
+OTP_COOLDOWN_SECONDS = 60  # 5 minutes
 MAX_OTP_ATTEMPTS = 5
 
 # email -> {"code": str, "expires_at": float (monotonic), "attempts": int}
@@ -43,6 +43,11 @@ def _purge_expired() -> None:
 
 # [3] SEND GMAIL OTP: .env theke SENDER_EMAIL ar APP_PASSWORD niye SMTP diye Gmail e OTP pathay
 def send_otp_email(receiver_email: str) -> bool:
+    clean_key = receiver_email.strip().lower()
+    existing_entry = otp_store.get(clean_key)
+    if existing_entry and (time.time() - existing_entry.get("sent_at", 0.0)) < OTP_COOLDOWN_SECONDS:
+        wait_sec = int(OTP_COOLDOWN_SECONDS - (time.time() - existing_entry.get("sent_at", 0.0))) + 1
+        raise ValueError(f"Please wait {wait_sec} seconds before requesting another OTP.")
     sender_email = os.getenv("SENDER_EMAIL", "").strip()
     app_password = os.getenv("APP_PASSWORD", "").strip()
     if not sender_email or not app_password:

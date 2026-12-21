@@ -1158,3 +1158,96 @@ class TestChangePassword:
         )
         assert response.status_code == 401
 
+
+class TestAdvancedSecurityControls:
+    def test_honeypot_blocks_probe_paths(self, client):
+        r1 = client.get("/wp-admin")
+        assert r1.status_code == 403
+        r2 = client.get("/wp-admin/install.php")
+        assert r2.status_code == 403
+
+    def test_breached_password_rejected_on_register(self, client):
+        r = client.post(
+            "/register",
+            json={
+                "full_name": "Test User",
+                "email": "breach_check@example.com",
+                "password": "Password@123",
+            },
+        )
+        assert r.status_code == 422
+
+    def test_account_lockout_after_five_failed_logins(self, client):
+        email = "lockout_user@example.com"
+        client.post(
+            "/register",
+            json={
+                "full_name": "Lockout User",
+                "email": email,
+                "password": "UniqueStrong@99",
+            },
+        )
+        for _ in range(5):
+            r = client.post("/login", data={"username": email, "password": "WrongPassword@1"})
+            assert r.status_code == 401
+
+        r_locked = client.post("/login", data={"username": email, "password": "UniqueStrong@99"})
+        assert r_locked.status_code == 429
+        main._LOGIN_FAILURES.pop(email, None)
+
+    def test_per_email_otp_cooldown_enforced(self, client):
+        import time, pytest
+        import otp_service
+        email = "cooldown_target@example.com"
+        otp_service.otp_store[email] = {
+            "otp": "123456",
+            "expires_at": time.time() + 300,
+            "sent_at": time.time(),
+            "attempts": 0,
+        }
+        with pytest.raises(ValueError, match="wait"):
+            otp_service.send_otp_email(email)
+        otp_service.otp_store.pop(email, None)
+
+    def test_logout_revokes_token_immediately(self, client):
+        email = "logout_user@example.com"
+        client.post(
+            "/register",
+            json={
+                "full_name": "Logout User",
+                "email": email,
+                "password": "UniqueStrong@88",
+            },
+        )
+        login_res = client.post("/login", data={"username": email, "password": "UniqueStrong@88"})
+        token = login_res.json()["access_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        assert client.get("/profile", headers=headers).status_code == 200
+        assert client.post("/logout", headers=headers).status_code == 200
+        assert client.get("/profile", headers=headers).status_code == 401
+
+    def test_change_password_invalidates_old_token(self, client):
+        email = "chpwd_revoke@example.com"
+        client.post(
+            "/register",
+            json={
+                "full_name": "Change Pwd User",
+                "email": email,
+                "password": "UniqueStrong@77",
+            },
+        )
+        login_res = client.post("/login", data={"username": email, "password": "UniqueStrong@77"})
+        token = login_res.json()["access_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        r_chg = client.put(
+            "/change-password",
+            headers=headers,
+            json={
+                "current_password": "UniqueStrong@77",
+                "new_password": "BrandNewUnique@55",
+            },
+        )
+        assert r_chg.status_code == 200
+        assert client.get("/profile", headers=headers).status_code == 401
