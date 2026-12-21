@@ -13,6 +13,7 @@ Developed by Musaffa (ID: 24103069)
 - Perfume catalogue with category, brand and gender filtering + pagination
 - Shopping cart with server-side stock validation
 - Checkout in a single DB transaction with atomic stock reservation
+- Order cancellation (pending only) with automatic stock restoration
 - Server-side coupon validation (`AURA10`, `LUXURY15`, `WELCOME20`)
 - Admin panel: products, orders, customers, contact inquiries
 - Gmail OTP delivery with TTL, attempt limits and rate limiting
@@ -85,6 +86,12 @@ OTP/password reset, contact and account blocking.
   with `{email, new_password, otp}`.
 - `POST /orders/checkout` accepts an optional `coupon_code`; the discount is
   computed server-side and returned as `discount` / `total_amount`.
+- `PUT /orders/{order_id}/cancel` cancels an order **only when its status is
+  `Pending`**; `Confirmed` / `Shipped` / `Delivered` orders return `400`
+  ("Order cannot be cancelled once confirmed"). A successful cancel restores
+  the ordered stock atomically. Note: checkout currently creates orders as
+  `Confirmed`, so only orders moved to `Pending` (future payment flow) can
+  be cancelled.
 - `GET /products`, `/admin/orders`, `/admin/customers`, `/admin/inquiries`
   accept `skip` and `limit` (max 100, default 100).
 - Login uses OAuth2 form encoding (`application/x-www-form-urlencoded`

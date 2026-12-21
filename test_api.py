@@ -25,7 +25,7 @@ from fastapi.testclient import TestClient
 import main
 import models
 import otp_service
-from database import Base, engine
+from database import Base, SessionLocal, engine
 
 
 # ============================== HELPERS ==============================
@@ -113,6 +113,22 @@ def create_product(client, admin_token, **overrides):
     )
     assert response.status_code == 200, response.text
     return response.json()
+
+
+def set_order_status(order_id, status):
+    """Test helper: move an order between statuses.
+
+    The API exposes no admin status-update endpoint yet, so tests set the
+    status directly in the database.
+    """
+    db = SessionLocal()
+    try:
+        db.query(models.Order).filter(models.Order.id == order_id).update(
+            {"status": status}
+        )
+        db.commit()
+    finally:
+        db.close()
 
 
 # ============================== DOCS ==============================
@@ -650,3 +666,123 @@ class TestContactAndBlocking:
             "/profile", headers=auth_header(customer["token"])
         )
         assert response.status_code == 403
+
+
+# ============================== ORDER CANCELLATION ==============================
+class TestOrderCancellation:
+    def _place_order(self, client, admin_token, customer, stock=10, quantity=3):
+        """Create a product, add to cart and check out (status = Confirmed)."""
+        product_id = create_product(client, admin_token, stock=stock)["id"]
+        headers = auth_header(customer["token"])
+        client.post(
+            "/cart", json={"perfume_id": product_id, "quantity": quantity},
+            headers=headers,
+        )
+        response = client.post(
+            "/orders/checkout",
+            json={"shipping_address": "Banani, Dhaka"},
+            headers=headers,
+        )
+        assert response.status_code == 200, response.text
+        return product_id, response.json()["order_id"]
+
+    def test_cancel_pending_order_restores_stock(
+        self, client, admin_token, customer
+    ):
+        product_id, order_id = self._place_order(
+            client, admin_token, customer, stock=10, quantity=3
+        )
+        # Checkout reserved the stock: 10 - 3 = 7.
+        assert client.get(f"/products/{product_id}").json()["stock"] == 7
+
+        set_order_status(order_id, "Pending")
+        headers = auth_header(customer["token"])
+        response = client.put(f"/orders/{order_id}/cancel", headers=headers)
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "Cancelled"
+
+        # Stock restored in the same transaction: 7 + 3 = 10.
+        assert client.get(f"/products/{product_id}").json()["stock"] == 10
+        orders = client.get("/orders/my", headers=headers).json()
+        assert orders[0]["status"] == "Cancelled"
+
+    def test_cancel_confirmed_order_rejected(self, client, admin_token, customer):
+        product_id, order_id = self._place_order(
+            client, admin_token, customer, stock=10, quantity=3
+        )
+        # Checkout creates the order as "Confirmed" - must NOT be cancellable.
+        response = client.put(
+            f"/orders/{order_id}/cancel", headers=auth_header(customer["token"])
+        )
+        assert response.status_code == 400
+        assert (
+            response.json()["detail"]
+            == "Order cannot be cancelled once confirmed"
+        )
+        # Stock untouched, status untouched.
+        assert client.get(f"/products/{product_id}").json()["stock"] == 7
+        orders = client.get(
+            "/orders/my", headers=auth_header(customer["token"])
+        ).json()
+        assert orders[0]["status"] == "Confirmed"
+
+    def test_cancel_rejected_for_shipped_and_delivered(
+        self, client, admin_token, customer
+    ):
+        for status in ["Shipped", "Delivered"]:
+            product_id, order_id = self._place_order(
+                client, admin_token, customer, stock=10, quantity=3
+            )
+            set_order_status(order_id, status)
+            response = client.put(
+                f"/orders/{order_id}/cancel",
+                headers=auth_header(customer["token"]),
+            )
+            assert response.status_code == 400, status
+            assert (
+                response.json()["detail"]
+                == "Order cannot be cancelled once confirmed"
+            )
+            assert client.get(f"/products/{product_id}").json()["stock"] == 7
+
+    def test_order_cannot_be_cancelled_twice(
+        self, client, admin_token, customer
+    ):
+        product_id, order_id = self._place_order(
+            client, admin_token, customer, stock=10, quantity=3
+        )
+        set_order_status(order_id, "Pending")
+        headers = auth_header(customer["token"])
+
+        first = client.put(f"/orders/{order_id}/cancel", headers=headers)
+        assert first.status_code == 200
+
+        second = client.put(f"/orders/{order_id}/cancel", headers=headers)
+        assert second.status_code == 400
+        # Stock must have been restored exactly ONCE (not 10 + 3 again).
+        assert client.get(f"/products/{product_id}").json()["stock"] == 10
+
+    def test_cannot_cancel_other_users_order(
+        self, client, admin_token, customer
+    ):
+        _, order_id = self._place_order(client, admin_token, customer)
+        set_order_status(order_id, "Pending")
+
+        intruder_email = "intruder@example.com"
+        register_user(client, intruder_email)
+        intruder_token = login(client, intruder_email, "Password123!")[
+            "access_token"
+        ]
+        response = client.put(
+            f"/orders/{order_id}/cancel", headers=auth_header(intruder_token)
+        )
+        assert response.status_code == 404
+
+    def test_cancel_missing_order_returns_404(self, client, customer):
+        response = client.put(
+            "/orders/999999/cancel", headers=auth_header(customer["token"])
+        )
+        assert response.status_code == 404
+
+    def test_cancel_requires_authentication(self, client):
+        assert client.put("/orders/1/cancel").status_code == 401
