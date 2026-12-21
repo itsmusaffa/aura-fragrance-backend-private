@@ -43,6 +43,16 @@ PUBLIC_KEY = _load_key("JWT_PUBLIC_KEY", PUBLIC_KEY_PATH)
 
 
 # [3] PASSWORD HASHING: User er password ke bcrypt + salt diye secret hash code e convert kore
+
+# [8] BREACHED PASSWORD BLOCKER: Hacker der dictionary te thaka common password block kore
+_COMMON_BREACHED_PASSWORDS = {
+    "password@123", "admin@123", "admin@1234", "welcome@123",
+    "qwerty@123", "12345678@a", "pass@1234", "aura@1234",
+}
+
+def is_breached_password(password: str) -> bool:
+    return password.strip().lower() in _COMMON_BREACHED_PASSWORDS
+
 def get_password_hash(password: str) -> str:
     pwd_bytes = password.encode("utf-8")[:_BCRYPT_MAX_BYTES]
     salt = bcrypt.gensalt()

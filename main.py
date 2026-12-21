@@ -7,6 +7,7 @@ from decimal import Decimal
 from typing import Optional
 
 import jwt
+from fastapi.responses import JSONResponse
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
@@ -96,6 +97,11 @@ LOCKOUT_SECONDS = 900
 import logging
 audit_logger = logging.getLogger("aura.audit")
 
+
+# [15] HONEYPOT TRAP & IP AUTO-BAN: Hacker /wp-admin ba /phpmyadmin e hit korle IP block hoye jay
+_BANNED_IPS: set[str] = set()
+_HONEYPOT_PATHS = {"/wp-admin", "/wp-login.php", "/phpmyadmin", "/admin.php", "/.env"}
+
 app = FastAPI(
     title="Aura Fragrance World - Integrated Production API",
     docs_url=None if is_prod else "/docs",
@@ -161,6 +167,19 @@ async def admin_audit_middleware(request: Request, call_next):
             request.client.host if request.client else "unknown",
         )
     return response
+
+
+@app.middleware("http")
+async def honeypot_security_middleware(request: Request, call_next):
+    client_ip = request.client.host if request.client else "unknown"
+    if client_ip in _BANNED_IPS:
+        return JSONResponse(status_code=403, content={"detail": "Access denied: IP banned by security policy"})
+    if request.url.path.lower() in _HONEYPOT_PATHS:
+        audit_logger.warning("HONEYPOT_TRIGGERED | ip=%s path=%s", client_ip, request.url.path)
+        if client_ip not in ("127.0.0.1", "localhost", "testclient"):
+            _BANNED_IPS.add(client_ip)
+        return JSONResponse(status_code=403, content={"detail": "Unauthorized probe detected and logged"})
+    return await call_next(request)
 
 app.add_middleware(
     CORSMiddleware,
