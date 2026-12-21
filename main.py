@@ -228,6 +228,10 @@ class CouponValidate(BaseModel):
     subtotal: float = Field(ge=0)
 
 
+class OrderStatusUpdate(BaseModel):
+    status: str = Field(min_length=1, max_length=30)
+
+
 class OTPRequest(BaseModel):
     email: str = Field(min_length=5, max_length=100)
 
@@ -634,7 +638,9 @@ def checkout_order(
         discount_amount=discount,
         coupon_code=coupon_code,
         shipping_address=data.shipping_address,
-        status="Confirmed",
+        # Orders start as Pending so the customer can still cancel them;
+        # the store moves them to Confirmed via PUT /admin/orders/{id}/status.
+        status="Pending",
     )
     db.add(new_order)
     db.flush()  # obtain order.id inside the same transaction
@@ -884,6 +890,111 @@ def get_all_orders(
         }
         for o in orders
     ]
+
+
+# Canonical spelling for every status the order lifecycle may hold.
+ORDER_STATUSES = {
+    "pending": "Pending",
+    "confirmed": "Confirmed",
+    "shipped": "Shipped",
+    "delivered": "Delivered",
+    "cancelled": "Cancelled",
+}
+
+
+@app.put("/admin/orders/{order_id}/status", tags=["Admin Panel"])
+def update_order_status(
+    order_id: int,
+    data: OrderStatusUpdate,
+    db: Session = Depends(get_db),
+    admin: models.User = Depends(get_admin_user),
+):
+    """Admin updates an order's status with correct stock bookkeeping.
+
+    - -> Cancelled   : stock is restored (+quantity per line item), exactly
+                       once even under concurrent requests
+    - Cancelled -> * : stock is re-reserved atomically (400 if sold out)
+    - any other move : plain status change
+    """
+    new_status = ORDER_STATUSES.get(data.status.strip().lower())
+    if new_status is None:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Invalid status. Allowed: Pending, Confirmed, "
+                "Shipped, Delivered, Cancelled"
+            ),
+        )
+
+    order = db.query(models.Order).filter(models.Order.id == order_id).first()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    if order.status == new_status:
+        return {
+            "message": f"Order is already {new_status}",
+            "order_id": order.id,
+            "status": order.status,
+        }
+
+    if new_status == "Cancelled":
+        # Atomic claim: only one request can move a NON-cancelled order to
+        # Cancelled, so the stock restore below can never run twice.
+        claimed = (
+            db.query(models.Order)
+            .filter(
+                models.Order.id == order.id,
+                func.lower(models.Order.status) != "cancelled",
+            )
+            .update({"status": "Cancelled"}, synchronize_session=False)
+        )
+        if claimed != 1:
+            db.rollback()
+            return {
+                "message": "Order is already Cancelled",
+                "order_id": order.id,
+                "status": "Cancelled",
+            }
+        for item in order.items:
+            db.query(models.Perfume).filter(
+                models.Perfume.id == item.perfume_id
+            ).update(
+                {"stock": models.Perfume.stock + item.quantity},
+                synchronize_session=False,
+            )
+    else:
+        if order.status.lower() == "cancelled":
+            # Reinstating a cancelled order must re-reserve its stock,
+            # otherwise the shop could sell items it no longer has.
+            for item in order.items:
+                reserved = (
+                    db.query(models.Perfume)
+                    .filter(
+                        models.Perfume.id == item.perfume_id,
+                        models.Perfume.stock >= item.quantity,
+                    )
+                    .update(
+                        {"stock": models.Perfume.stock - item.quantity},
+                        synchronize_session=False,
+                    )
+                )
+                if reserved != 1:
+                    db.rollback()
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            "Not enough stock to reactivate this order "
+                            f"({item.perfume.name})"
+                        ),
+                    )
+        order.status = new_status
+
+    db.commit()
+    return {
+        "message": "Order status updated",
+        "order_id": order.id,
+        "status": new_status,
+    }
 
 
 @app.get("/admin/customers", tags=["Admin Panel"])
