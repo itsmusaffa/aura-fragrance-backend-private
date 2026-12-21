@@ -249,6 +249,7 @@ class OTPVerify(BaseModel):
 
 
 # ============================= AUTH & RBAC =============================
+# [2] AUTH GUARD: Header theke Bearer token niye check kore user logged-in kina ar blocked kina
 def get_current_user(
     token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)
 ):
@@ -278,6 +279,7 @@ def get_admin_user(current_user: models.User = Depends(get_current_user)):
 
 
 # ============ 1. AUTHENTICATION, PROFILE & PASSWORD RESET ============
+# [4] REGISTER API: Notun customer account khole ar password bcrypt diye hash kore save kore
 @app.post("/register", tags=["Authentication"])
 @limiter.limit("10/minute")
 def register(request: Request, user: UserRegister, db: Session = Depends(get_db)):
@@ -309,6 +311,7 @@ def register(request: Request, user: UserRegister, db: Session = Depends(get_db)
     }
 
 
+# [5] LOGIN API: Email ar password check kore ES256 JWT token return kore (Rate limit: 10/min)
 @app.post("/login", tags=["Authentication"])
 @limiter.limit("5/minute")
 def login(
@@ -334,6 +337,7 @@ def login(
     }
 
 
+# [7] FORGOT PASSWORD - STEP 3: OTP verify kore notun password hash kore DB te save kore
 @app.post("/reset-password", tags=["Authentication"])
 @limiter.limit("10/minute")
 def reset_password(
@@ -428,6 +432,7 @@ def get_all_brands(db: Session = Depends(get_db)):
     return db.query(models.Brand).all()
 
 
+# [8] GET PRODUCTS & SMART SEARCH: Sob perfume dekhay; woMAn/woman/Women jevabei search koruk result dey
 @app.get("/products", tags=["Public Store"])
 def get_products(
     category: Optional[str] = None,
@@ -638,6 +643,7 @@ def validate_coupon(request: Request, data: CouponValidate):
     }
 
 
+# [10] CHECKOUT & ORDER LOGIC: Admin hole block (403) kore, coupon discount kate, atomic stock komay ar order save kore
 @app.post("/orders/checkout", tags=["Cart & Orders"])
 def checkout_order(
     data: OrderCheckout,
@@ -821,6 +827,7 @@ def get_order_detail(
     return _order_detail(order)
 
 
+# [11] CANCEL ORDER & RESTORE STOCK: Order Pending thakle cancel kore perfume er stock abar ferot dey
 @app.put("/orders/{order_id}/cancel", tags=["Cart & Orders"])
 def cancel_order(
     order_id: int,
@@ -886,6 +893,7 @@ def cancel_order(
 
 
 # ============================= 4. ADMIN PANEL =============================
+# [9] ADMIN ADD PERFUME: Shudhu Admin notun perfume, brand ar category DB te jog korte pare
 @app.post("/admin/products", tags=["Admin Panel"])
 def add_perfume(
     data: PerfumeCreate,
@@ -1244,6 +1252,7 @@ def get_contact_inquiries(
 
 
 # ========================= 5. GMAIL OTP VERIFICATION =========================
+# [6] FORGOT PASSWORD - STEP 1: User er Gmail e 6-digit OTP pathay (Rate limit: 5/min)
 @app.post("/send-otp", tags=["Authentication"])
 @limiter.limit("5/minute")
 def send_otp(request: Request, data: OTPRequest):
